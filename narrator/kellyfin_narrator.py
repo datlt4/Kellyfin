@@ -437,7 +437,8 @@ def sentences(cues, limit=350):
 
 def tts_edge(cues, voice, duration, dest, tmp, on_progress, sequential=False, tl="vi"):
     """edge-tts per line, each placed at its start on one timeline; `sequential`: one line after the other (an audio
-    lesson has no picture to keep time with), so a line is never cut or laid over the next. A line edge-tts cannot make
+    lesson has no picture to keep time with), so a line is never cut or laid over the next. A line whose audio is
+    longer than its slot (next start - this start) is sped up with atempo to fit, never slowed down. A line edge-tts cannot make
     (Microsoft throttles/drops connections) is read with Google Translate TTS instead; if the edge-tts probe itself does
     not answer, the whole job is read with Google TTS rather than failed."""
     import edge_tts
@@ -528,6 +529,19 @@ def tts_edge(cues, voice, duration, dest, tmp, on_progress, sequential=False, tl
                            capture_output=True)
         return r.stdout if r.returncode == 0 else b""
 
+    def atempo_chain(speed):
+        parts = []
+        while speed > 2.0:
+            parts.append("atempo=2.0")
+            speed /= 2.0
+        parts.append(f"atempo={speed:.3f}")
+        return ",".join(parts)
+
+    def decode_sped(mp3, speed):
+        r = subprocess.run(["ffmpeg", "-v", "error", "-i", mp3, "-filter:a", atempo_chain(speed),
+                            "-f", "s16le", "-ac", "2", "-ar", str(SR), "-"], capture_output=True)
+        return r.stdout if r.returncode == 0 else b""
+
     # A truncated mp3 (the stream broke off) is made again once; still bad, the line stays silent.
     redo = [(i, c[2]) for i, c in enumerate(cues) if os.path.isfile(os.path.join(voice_dir, f"{i:05}.mp3"))
             and not decode(os.path.join(voice_dir, f"{i:05}.mp3"))]
@@ -539,6 +553,7 @@ def tts_edge(cues, voice, duration, dest, tmp, on_progress, sequential=False, tl
 
         asyncio.run(again())
     unreadable, placed, cursor = [], [], 0
+    sped_n, sped_max = 0, 1.0
     for i, (start, _, text) in enumerate(cues):
         mp3 = os.path.join(voice_dir, f"{i:05}.mp3")
         if not os.path.isfile(mp3):
@@ -552,7 +567,25 @@ def tts_edge(cues, voice, duration, dest, tmp, on_progress, sequential=False, tl
             placed.append((cursor, a))
             cursor += len(a) + int(PODCAST_GAP * SR) * 2
         else:
+            nxt = cues[i + 1][0] if i + 1 < len(cues) else duration
+            window = nxt - start - (0.10 if i + 1 >= len(cues) else 0.15)
+            if window < 0.3:
+                window = 0.3
+            dur = len(a) / 2 / SR
+            if dur > window > 0:
+                speed = dur / window
+                fast = decode_sped(mp3, speed)
+                if fast:
+                    fa = np.frombuffer(fast[: len(fast) // 4 * 4], dtype=np.int16).astype(np.int32)
+                    maxn = int(window * SR) * 2
+                    if len(fa) > maxn:
+                        fa = fa[:maxn]
+                    a = fa
+                    sped_n += 1
+                    sped_max = max(sped_max, speed)
             placed.append((int(start * SR) * 2, a))
+    if sped_n and not sequential:
+        log(f"edge-tts: {sped_n} of {len(cues)} lines sped up to fit their slot (max {sped_max:.2f}x)")
     buf = np.zeros(cursor if sequential else int((duration + 1) * SR) * 2, dtype=np.int32)
     for off, a in placed:
         n = max(0, min(len(a), len(buf) - off))
