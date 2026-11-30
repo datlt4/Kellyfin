@@ -20,13 +20,23 @@ pub async fn entries(db: &SqlitePool, lib: i64) -> sqlx::Result<Vec<Entry>> {
 }
 
 fn order(roots: &[String], items: Vec<(i64, String, String)>) -> Vec<Entry> {
+    let multi = roots.len() > 1;
     let mut keyed: Vec<(Vec<String>, String, i64, String)> = items
         .into_iter()
         .map(|(id, path, sort_title)| {
             let dir = Path::new(&path).parent().unwrap_or(Path::new(""));
             // The longest folder of the library that holds the file.
-            let rel = roots.iter().filter_map(|r| dir.strip_prefix(r).ok()).min_by_key(|p| p.components().count()).unwrap_or(dir);
-            let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            let hit = roots.iter().filter_map(|r| dir.strip_prefix(r).ok().map(|p| (r, p))).min_by_key(|(_, p)| p.components().count());
+            let parts: Vec<String> = match hit {
+                // A file directly in one root of several: keep that root's
+                // own name as the folder, or every root flattens into "".
+                Some((root, rel)) if rel.components().count() == 0 && multi => {
+                    vec![Path::new(root).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.clone())]
+                }
+                Some((_, rel)) => rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect(),
+                // No root holds the file (a root was deleted): keep the old fallback.
+                None => dir.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect(),
+            };
             (parts.iter().map(|p| util::sort_key(p)).collect(), sort_title, id, parts.join("/"))
         })
         .collect();
@@ -111,6 +121,25 @@ mod tests {
         assert_eq!(e.iter().map(|x| x.id).collect::<Vec<_>>(), [4, 3, 2, 1]);
         assert_eq!(e[1].folder, "02 - Second");
         assert_eq!(e[0].folder, "");
+    }
+
+    #[test]
+    fn multi_root_keeps_each_root_name() {
+        let roots = vec!["/m/Prison Break Seasion 1".to_owned(), "/m/Prison Break Seasion 2".to_owned()];
+        let it = |id, p: &str, t: &str| (id, p.to_owned(), t.to_owned());
+        let e = order(
+            &roots,
+            vec![
+                it(1, "/m/Prison Break Seasion 1/001 a.mp4", "001 a"),
+                it(2, "/m/Prison Break Seasion 2/001 a.mp4", "001 a"),
+                it(3, "/m/Prison Break Seasion 1/sub/002 b.mp4", "002 b"),
+            ],
+        );
+        assert_eq!(e.iter().map(|x| x.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(e[0].folder, "Prison Break Seasion 1");
+        assert_eq!(e[1].folder, "Prison Break Seasion 2");
+        // Nesting under a root stays relative to that root (as before).
+        assert_eq!(e[2].folder, "sub");
     }
 
     #[test]

@@ -51,11 +51,15 @@ pub async fn keyframe(State(st): State<AppState>, u: OptMedia, Path(id): Path<i6
     if q.at <= 0.0 {
         return Ok(Json(0.0));
     }
+    // A demux-only window ending just past `at` (GOPs are seconds long): the
+    // latest keyframe at or before `at`. Falling back to 0 keeps playback
+    // exact and only buffers more.
+    let from = (q.at - 120.0).max(0.0);
     let out = tokio::time::timeout(
         Duration::from_secs(10),
         Command::new("ffprobe")
             .args(["-v", "error", "-select_streams", "v:0", "-skip_frame", "nokey", "-show_entries", "frame=pts_time"])
-            .args(["-read_intervals", &format!("{}%+#1", q.at), "-of", "csv=p=0"])
+            .args(["-read_intervals", &format!("{}%+{}", from, q.at - from + 1.0), "-of", "csv=p=0"])
             .arg(format!("file:{path}"))
             .kill_on_drop(true)
             .output(),
@@ -63,8 +67,18 @@ pub async fn keyframe(State(st): State<AppState>, u: OptMedia, Path(id): Path<i6
     .await
     .map_err(|_| anyhow::anyhow!("ffprobe timeout"))?
     .map_err(anyhow::Error::from)?;
-    let t = String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok());
-    Ok(Json(t.filter(|t| *t <= q.at).unwrap_or(q.at)))
+    let t = String::from_utf8_lossy(&out.stdout);
+    Ok(Json(pick_keyframe_before(&t, q.at)))
+}
+
+/// Latest timestamp in ffprobe's keyframe list at or before `at` (0 when the
+/// window holds none: starting the remux there is always exact).
+fn pick_keyframe_before(output: &str, at: f64) -> f64 {
+    output
+        .lines()
+        .filter_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok())
+        .filter(|t| *t <= at)
+        .fold(0.0, f64::max)
 }
 
 #[derive(Deserialize)]
@@ -338,6 +352,16 @@ pub async fn user_data(State(st): State<AppState>, u: User, Path(id): Path<i64>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyframe_before_at() {
+        // Timestamps the fixed window would list for a 10 s GOP.
+        let out = "1190.000000,\n1200.000000,\n1210.000000,\n";
+        assert_eq!(pick_keyframe_before(out, 1205.0), 1200.0); // between keyframes: the earlier one
+        assert_eq!(pick_keyframe_before(out, 1200.0), 1200.0); // exactly on one
+        assert_eq!(pick_keyframe_before(out, 5.0), 0.0); // none before: start at 0, always exact
+        assert_eq!(pick_keyframe_before("garbage\n,\n", 99.0), 0.0);
+    }
 
     #[test]
     fn finds_external_subs() {

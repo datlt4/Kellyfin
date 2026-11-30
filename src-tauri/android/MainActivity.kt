@@ -79,10 +79,27 @@ class NativeBridge(private val activity: MainActivity) {
     activity.keepPlaying = on
   }
 
+  /** Picture-in-picture: the WebView has no PiP web API, so the player (src/native.ts) asks natively. */
+  @JavascriptInterface
+  fun enterPip(ratio: Double) {
+    if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) return
+    activity.runOnUiThread {
+      try {
+        val p = android.app.PictureInPictureParams.Builder()
+        if (ratio.isFinite() && ratio > 0.3 && ratio < 4.0) {
+          val h = 1000
+          p.setAspectRatio(android.util.Rational((h * ratio).toInt(), h))
+        }
+        activity.enterPictureInPictureMode(p.build())
+      } catch (e: Exception) {
+        android.util.Log.w("KellyfinNative", "enterPip failed: $e")
+      }
+    }
+  }
+
   /** Hides the system bars and turns landscape regardless of auto-rotate; off restores both. */
   @JavascriptInterface
-  fun setFullscreen(on: Boolean) {
-    activity.runOnUiThread {
+  fun setFullscreen(on: Boolean) {    activity.runOnUiThread {
       val bars = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
       if (on) {
         bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE

@@ -102,7 +102,7 @@ export type NarrationOverview = {
     stage: number; step: string | null; progress: number; error: string | null; worker: string | null; updated_at: number;
   }[];
 };
-export type ScanStatus = { running: boolean; phase: string; done: number; total: number; error: string | null; finished_at: number | null };
+export type ScanStatus = { running: boolean; phase: string; done: number; total: number; error: string | null; finished_at: number | null; queued: number };
 
 export const isTauri = "__TAURI_INTERNALS__" in window;
 

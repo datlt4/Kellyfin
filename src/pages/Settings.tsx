@@ -1,5 +1,5 @@
 import { A, Navigate, useParams } from "@solidjs/router";
-import { createEffect, createResource, createSignal, For, Match, on, onCleanup, Show, Switch } from "solid-js";
+import { createEffect, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
 import {
   activeServer, api, ApiError, appVersion, fmtClock, img, isTauri, refreshUser, serverVersion, upload, user,
   checkNarration, type Info, type Lib, type LibRow, type NarrationConfig, type NarrationInputCheck, type PipeGraph, type Preset, type NarrationOverview, type ScanStatus, type UpscaleOverview, type UserRow, type OpenRouterModel, type OpenRouterState,
@@ -415,13 +415,36 @@ function LibraryEditor(props: { lib?: LibRow; onDone: () => void }) {
   const [name, setName] = createSignal(props.lib?.name ?? "");
   const [paths, setPaths] = createSignal<string[]>(props.lib?.paths ?? []);
   const [picking, setPicking] = createSignal(false);
+  const [saving, setSaving] = createSignal(false);
   const act = useAction();
   const save = (e: Event) => {
     e.preventDefault();
+    if (saving()) return; // the server can take a while: ignore double clicks
+    setSaving(true);
     act.run(async () => {
-      const body = JSON.stringify({ name: name(), paths: paths() });
-      if (props.lib) await api(`/admin/libraries/${props.lib.id}`, { method: "PATCH", body });
-      else await api("/admin/libraries", { method: "POST", body });
+      try {
+        const body = JSON.stringify({ name: name(), paths: paths() });
+        if (props.lib) await api(`/admin/libraries/${props.lib.id}`, { method: "PATCH", body });
+        else await api("/admin/libraries", { method: "POST", body });
+      } catch (err) {
+        // The first click may already have created it while the server was
+        // slow (the retry then 409s): go back to the list instead of sticking
+        // on this dialog with "a library with that name exists".
+        if (!props.lib) {
+          try {
+            const rows = await api<LibRow[]>("/admin/libraries");
+            if (rows.some((l) => l.name === name())) {
+              props.onDone();
+              return;
+            }
+          } catch {
+            /* fall through to the original error */
+          }
+        }
+        throw err;
+      } finally {
+        setSaving(false);
+      }
       props.onDone();
     });
   };
@@ -442,7 +465,7 @@ function LibraryEditor(props: { lib?: LibRow; onDone: () => void }) {
         <button type="button" class="btn small" onClick={() => setPicking(true)}>+ Add folder</button>
       </div>
       <div class="row-btns">
-        <button class="btn primary">{props.lib ? "Save" : "Add and scan"}</button>
+        <button class="btn primary" disabled={saving()}>{props.lib ? "Save" : saving() ? "Adding…" : "Add and scan"}</button>
         <button type="button" class="btn" onClick={props.onDone}>Cancel</button>
       </div>
       <act.Note />
@@ -470,27 +493,38 @@ function Libraries() {
     return (libs() ?? []).filter((l) => !f || l.name.toLowerCase().includes(f) || l.paths.some((p) => p.toLowerCase().includes(f)));
   };
   const done = () => { setEditing(null); refetch(); };
-  // Follow the scan to its end, then reload rows and thumbnails.
   const [progress, setProgress] = createSignal<string | null>(null);
   let alive = true;
   onCleanup(() => (alive = false));
+  // Follow a scan to its end, then reload rows and thumbnails. Progress lives
+  // on the server, so this also resumes after an F5 in the middle of a scan.
+  const followScan = async (label: string) => {
+    try {
+      while (alive) {
+        const s = await api<ScanStatus>("/admin/scan");
+        if (!s.running) {
+          if (s.error) throw new Error(s.error);
+          break;
+        }
+        setProgress(`${label} — ${s.phase} ${s.done}/${s.total}${s.queued ? ` (+${s.queued} queued)` : ""}`);
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    } finally {
+      setProgress(null);
+    }
+    refetch();
+  };
+  onMount(() => {
+    api<ScanStatus>("/admin/scan")
+      .then((s) => {
+        if (s.running && alive) act.run(() => followScan("Scanning"));
+      })
+      .catch(() => {});
+  });
   const scanLib = (l: LibRow) =>
     act.run(async () => {
       await api("/admin/scan", { method: "POST", body: JSON.stringify({ library_id: l.id }) });
-      try {
-        while (alive) {
-          const s = await api<ScanStatus>("/admin/scan");
-          if (!s.running) {
-            if (s.error) throw new Error(s.error);
-            break;
-          }
-          setProgress(`Scanning ${l.name} — ${s.phase} ${s.done}/${s.total}`);
-          await new Promise((r) => setTimeout(r, 1000));
-        }
-      } finally {
-        setProgress(null);
-      }
-      refetch();
+      await followScan(`Scanned ${l.name}`);
     }, `Scanned ${l.name}`);
   const setImage = async (l: LibRow) => {
     const f = await pickFile("image/*");
@@ -746,6 +780,8 @@ function Pipelines(props: { voices: string[]; edgeVoices: string[]; onSaved: () 
   );
 }
 const busy = (status: string) => status === "running" || status === "muxing";
+// A queue of hundreds must not push failed/done off screen: each status shows one page at a time.
+const JOB_PAGE = 20;
 
 function Stages(props: { status: string; stage: number }) {
   const state = (i: number) =>
@@ -760,6 +796,17 @@ function Stages(props: { status: string; stage: number }) {
 function Narration() {
   const [ov, { refetch }] = createResource(() => api<NarrationOverview>("/admin/narration"));
   const [libs] = createResource(() => api<Lib[]>("/libraries"));
+  const [limit, setLimit] = createSignal<Record<string, number>>({});
+  const cap = (st: string) => (st === "running" || st === "muxing" ? Infinity : limit()[st] ?? JOB_PAGE);
+  const shownJobs = () => {
+    const seen: Record<string, number> = {};
+    return (ov()?.jobs ?? []).filter((j) => (seen[j.status] = (seen[j.status] ?? 0) + 1) <= cap(j.status));
+  };
+  const hiddenJobs = () => {
+    const n: Record<string, number> = {};
+    for (const j of ov()?.jobs ?? []) n[j.status] = (n[j.status] ?? 0) + 1;
+    return Object.entries(n).map(([st, c]) => [st, c - cap(st)] as [string, number]).filter(([, h]) => h > 0);
+  };
   const [cfg, setCfg] = createSignal<NarrationConfig>({ voice_vi: "", voice_zh: "", lessons: "", jobs: "1" });
   // Fill the form once: the overview refreshes every few seconds and must not overwrite what is being typed.
   let filled = false;
@@ -931,7 +978,7 @@ function Narration() {
           {(ov()?.jobs ?? []).filter((j) => j.status === "done").length} done ·{" "}
           {(ov()?.jobs ?? []).filter((j) => j.status === "failed").length} failed
         </p>
-        <For each={ov()?.jobs} fallback={<p class="muted">No jobs yet.</p>}>
+        <For each={shownJobs()} fallback={<p class="muted">No jobs yet.</p>}>
           {(j) => (
             <div class="suspect" classList={{ running: busy(j.status) }}>
               <div>
@@ -954,6 +1001,11 @@ function Narration() {
             </div>
           )}
         </For>
+        <div class="row-btns">
+          <For each={hiddenJobs()}>
+            {([st, n]) => <button class="btn small" onClick={() => setLimit({ ...limit(), [st]: (limit()[st] ?? JOB_PAGE) + JOB_PAGE })}>Show more {st} ({n} hidden)</button>}
+          </For>
+        </div>
       </section>
     </>
   );

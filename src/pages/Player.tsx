@@ -1,7 +1,7 @@
 import { useNavigate, useParams, useSearchParams } from "@solidjs/router";
 import { createEffect, createResource, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import Icon from "../components/Icon";
-import { nativeFullscreen, setFullscreen, setPlaying as keepPlaying } from "../native";
+import { enterPip, nativeFullscreen, nativePip, setFullscreen, setPlaying as keepPlaying } from "../native";
 import { airplay, castAvailable, castDevice, castLoad, castSeek, castToggle, initCast, remotePaused, remoteTime, requestCast, stopCast } from "../cast";
 import { api, authToken, fmtClock, img, mediaUrl, server, streamLabel, subLabel, type ItemDetail } from "../api";
 import {
@@ -406,9 +406,16 @@ function PlayerView(props: { id: string }) {
     (screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> }).lock?.("landscape").catch(() => {});
   }
 
-  const pipOk = "pictureInPictureEnabled" in document && document.pictureInPictureEnabled;
-  const pip = () =>
-    document.pictureInPictureElement ? document.exitPictureInPicture() : video.requestPictureInPicture().catch(() => {});
+  const pipOk = nativePip || ("pictureInPictureEnabled" in document && document.pictureInPictureEnabled);
+  const pip = () => {
+    if (document.pictureInPictureElement) return void document.exitPictureInPicture();
+    // The Android WebView has no PiP web API: enter natively, keeping the video's shape.
+    if (nativePip && !("pictureInPictureEnabled" in document && document.pictureInPictureEnabled))
+      return void enterPip(video.videoWidth > 0 && video.videoHeight > 0 ? video.videoWidth / video.videoHeight : 16 / 9);
+    video.requestPictureInPicture().catch(() => {
+      if (nativePip) enterPip(video.videoWidth > 0 && video.videoHeight > 0 ? video.videoWidth / video.videoHeight : 16 / 9);
+    });
+  };
 
   // Black bars found by the scan: zoom the picture past them, unless turned off (remembered).
   const [cropOn, setCropOn] = createSignal(localStorage.getItem("crop") !== "0");

@@ -4,6 +4,7 @@ import { isTauri } from "./api";
 type Bridge = {
   setFullscreen(on: boolean): void;
   setPlaying?(on: boolean): void; // absent in apps older than 2.1.0
+  enterPip?(ratio: number): void; // absent in apps older than 2.19.9
 };
 
 const android = (window as unknown as { KellyfinNative?: Bridge }).KellyfinNative;
@@ -20,6 +21,10 @@ export function setFullscreen(on: boolean) {
 
 /** Android app: keep the sound when the app goes to the background or the screen locks. */
 export const setPlaying = (on: boolean) => android?.setPlaying?.(on);
+
+/** Android app: the WebView has no PiP web API, so the player enters PiP natively. */
+export const nativePip = typeof android?.enterPip === "function";
+export const enterPip = (ratio: number) => android?.enterPip?.(ratio);
 
 // The Android app already pads the WebView by the system bars: the page must not add CSS safe areas on top.
 if (android) {

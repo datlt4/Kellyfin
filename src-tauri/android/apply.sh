@@ -10,6 +10,9 @@ APP_GRADLE=src-tauri/gen/android/app/build.gradle.kts
 sed -i.bak 's|manifestPlaceholders\["usesCleartextTraffic"\] = "false"|manifestPlaceholders["usesCleartextTraffic"] = "true"|' "$APP_GRADLE" && rm "$APP_GRADLE.bak"
 grep -q usesCleartextTraffic "$GEN/AndroidManifest.xml" ||
   { sed -i.bak 's|<application|<application android:usesCleartextTraffic="true"|' "$GEN/AndroidManifest.xml" && rm "$GEN/AndroidManifest.xml.bak"; }
+# The player enters picture-in-picture natively (the WebView has no PiP web API).
+grep -q 'supportsPictureInPicture' "$GEN/AndroidManifest.xml" ||
+  { sed -i.bak 's|<activity|<activity android:supportsPictureInPicture="true"|' "$GEN/AndroidManifest.xml" && rm "$GEN/AndroidManifest.xml.bak"; }
 ! grep -q 'usesCleartextTraffic"] = "false"' "$APP_GRADLE" || { echo "cleartext still disabled in $APP_GRADLE"; exit 1; }
 # Build-logic plugins also live on Maven Central; the plugin portal alone misses them on a fresh cache.
 grep -q pluginManagement src-tauri/gen/android/settings.gradle ||

@@ -22,18 +22,26 @@ pub struct Status {
     pub total: usize,
     pub error: Option<String>,
     pub finished_at: Option<i64>,
+    /// Scans waiting behind the running one (a POST while busy queues instead of 409).
+    pub queued: usize,
 }
 
 #[derive(Default)]
-pub struct Scanner(Mutex<Status>);
+struct Inner {
+    status: Status,
+    queue: std::collections::VecDeque<Option<i64>>,
+}
+
+#[derive(Default)]
+pub struct Scanner(Mutex<Inner>);
 
 impl Scanner {
     pub fn status(&self) -> Status {
-        self.0.lock().unwrap().clone()
+        self.0.lock().unwrap().status.clone()
     }
 
     fn update(&self, f: impl FnOnce(&mut Status)) {
-        f(&mut self.0.lock().unwrap())
+        f(&mut self.0.lock().unwrap().status)
     }
 
     fn phase(&self, phase: &str, total: usize) {
@@ -48,20 +56,40 @@ impl Scanner {
         self.update(|s| s.done += 1)
     }
 
-    /// Starts a background scan; false if one is already running.
+    /// Starts a background scan; while one runs, the request queues behind it
+    /// (deduped) instead of failing, so adding several folders/libraries in a
+    /// row scans them all. Always accepted.
     pub fn start(self: &Arc<Self>, db: SqlitePool, images: PathBuf, only: Option<i64>) -> bool {
         {
-            let mut s = self.0.lock().unwrap();
-            if s.running {
-                return false;
+            let mut inner = self.0.lock().unwrap();
+            if inner.status.running {
+                // A queued full scan covers everything; a full scan covers the queue.
+                if inner.queue.iter().any(|q| q.is_none()) {
+                    return true;
+                }
+                if only.is_none() {
+                    inner.queue.clear();
+                    inner.queue.push_back(None);
+                } else if !inner.queue.iter().any(|q| *q == only) {
+                    inner.queue.push_back(only);
+                }
+                inner.status.queued = inner.queue.len();
+                return true;
             }
-            *s = Status { running: true, ..Default::default() };
+            inner.status = Status { running: true, ..Default::default() };
         }
         let me = self.clone();
         tokio::spawn(async move {
-            let r = me.run(&db, &images, only).await;
+            let mut r = me.run(&db, &images, only).await;
+            loop {
+                let next = me.0.lock().unwrap().queue.pop_front();
+                let Some(next) = next else { break };
+                me.0.lock().unwrap().status.queued = me.0.lock().unwrap().queue.len();
+                r = me.run(&db, &images, next).await;
+            }
             me.update(|s| {
                 s.running = false;
+                s.queued = 0;
                 s.error = r.err().map(|e| format!("{e:#}"));
                 s.finished_at = Some(util::now());
             });

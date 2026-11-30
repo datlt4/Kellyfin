@@ -399,9 +399,7 @@ struct ScanReq {
 }
 
 async fn scan_start(State(st): State<AppState>, _a: Admin, Json(r): Json<ScanReq>) -> ApiResult<StatusCode> {
-    if st.scanner.start(st.db.clone(), st.images.clone(), r.library_id) {
-        Ok(StatusCode::ACCEPTED)
-    } else {
-        Err(ApiError::new(StatusCode::CONFLICT, "a scan is already running"))
-    }
+    // Queued behind a running scan when busy; always accepted.
+    st.scanner.start(st.db.clone(), st.images.clone(), r.library_id);
+    Ok(StatusCode::ACCEPTED)
 }

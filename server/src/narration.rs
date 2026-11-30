@@ -847,7 +847,7 @@ pub async fn overview(State(st): State<AppState>, _a: Admin) -> ApiResult<Json<O
          ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'muxing' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END,
            CASE WHEN j.status IN ('queued', 'paused') THEN -j.priority ELSE 0 END,
            CASE WHEN j.status IN ('queued', 'paused') THEN j.id ELSE -j.id END
-         LIMIT 500",
+         LIMIT 5000",
     )
     .fetch_all(&st.db)
     .await?;
