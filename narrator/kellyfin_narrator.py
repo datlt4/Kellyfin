@@ -936,11 +936,20 @@ def process(job):
 
     for nid in nodes:
         visit(nid)
+    # A "subtitle" source the video lacks drops its branch (translations, voices); the others still run.
+    dead = {nid for nid, n in nodes.items() if n["type"] == "subtitle" and (n.get("lang") or "") not in subs}
+    for nid in order:
+        if nodes[nid]["type"] != "mux" and any(a in dead for a in feeds.get(nid, [])):
+            dead.add(nid)
+    if all(nid in dead for nid, n in nodes.items() if n["type"] in ("whisper", "ocr", "subtitle")):
+        raise JobError("the video has none of the subtitles the pipeline reads")
+    if dead:
+        log(f"job {jid}: no {', '.join(sorted({nodes[d]['lang'] for d in dead if nodes[d]['type'] == 'subtitle'}))} subtitles, skipping {len(dead)} nodes")
     tmp = tempfile.mkdtemp(prefix=f"narration-{jid}-", dir=WORK)
     # Progress bar: 1 subtitles 0-30 %, 2 translation 30-50 %, 3 voices 50-90 % (4, the mux, is Kellyfin's).
     span = {1: (0.0, 0.3), 2: (0.3, 0.2), 3: (0.5, 0.4)}
     reused = set()  # languages read from the video's own subtitles (a "subtitle" node asked for them)
-    count = {k: sum(1 for n in nodes.values() if STAGE.get(n["type"]) == k) for k in span}
+    count = {k: sum(1 for nid, n in nodes.items() if STAGE.get(n["type"]) == k and nid not in dead) for k in span}
     done = {k: 0 for k in span}
 
     def step(stage, label, frac=0.0):
@@ -1056,13 +1065,15 @@ def process(job):
         # Outputs: every translation and every source wired to nothing (a subtitle file); voices pull what they read.
         used = {a for a, _ in g["edges"]}
         for nid in order:
+            if nid in dead:
+                continue
             if nodes[nid]["type"] == "translate" or (nodes[nid]["type"] in ("whisper", "ocr") and nid not in used):
                 produce(nid)
         # The voices (say Vietnamese and Chinese) are read aloud at the same time.
         plan = []
         for nid in order:
             n = nodes[nid]
-            if n["type"] != "voice":
+            if n["type"] != "voice" or nid in dead:
                 continue
             lang, cues = produce(feeds[nid][0])
             cues = [c for c in cues if speakable(c[2])]

@@ -1,5 +1,6 @@
 import { A, Navigate, useParams } from "@solidjs/router";
 import { createEffect, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createStore, reconcile } from "solid-js/store";
 import {
   activeServer, api, ApiError, appVersion, fmtClock, img, isTauri, refreshUser, serverVersion, upload, user,
   checkNarration, type Info, type Lib, type LibRow, type NarrationConfig, type NarrationInputCheck, type PipeGraph, type Preset, type NarrationOverview, type ScanStatus, type UpscaleOverview, type UserRow, type OpenRouterModel, type OpenRouterState,
@@ -780,8 +781,6 @@ function Pipelines(props: { voices: string[]; edgeVoices: string[]; onSaved: () 
   );
 }
 const busy = (status: string) => status === "running" || status === "muxing";
-// A queue of hundreds must not push failed/done off screen: each status shows one page at a time.
-const JOB_PAGE = 20;
 
 function Stages(props: { status: string; stage: number }) {
   const state = (i: number) =>
@@ -796,17 +795,9 @@ function Stages(props: { status: string; stage: number }) {
 function Narration() {
   const [ov, { refetch }] = createResource(() => api<NarrationOverview>("/admin/narration"));
   const [libs] = createResource(() => api<Lib[]>("/libraries"));
-  const [limit, setLimit] = createSignal<Record<string, number>>({});
-  const cap = (st: string) => (st === "running" || st === "muxing" ? Infinity : limit()[st] ?? JOB_PAGE);
-  const shownJobs = () => {
-    const seen: Record<string, number> = {};
-    return (ov()?.jobs ?? []).filter((j) => (seen[j.status] = (seen[j.status] ?? 0) + 1) <= cap(j.status));
-  };
-  const hiddenJobs = () => {
-    const n: Record<string, number> = {};
-    for (const j of ov()?.jobs ?? []) n[j.status] = (n[j.status] ?? 0) + 1;
-    return Object.entries(n).map(([st, c]) => [st, c - cap(st)] as [string, number]).filter(([, h]) => h > 0);
-  };
+  // The whole queue is shown: reconciled by id so a refresh updates rows in place instead of rebuilding thousands.
+  const [jobs, setJobs] = createStore<NarrationOverview["jobs"]>([]);
+  createEffect(() => setJobs(reconcile(ov()?.jobs ?? [], { key: "id" })));
   const [cfg, setCfg] = createSignal<NarrationConfig>({ voice_vi: "", voice_zh: "", lessons: "", jobs: "1" });
   // Fill the form once: the overview refreshes every few seconds and must not overwrite what is being typed.
   let filled = false;
@@ -846,7 +837,7 @@ function Narration() {
     act.run(async () => {
       await checkNarration((presets() ?? []).find((p) => p.id === preset())?.graph);
       const r = await api<{ queued: number; skipped: number }>("/admin/narration/jobs", { method: "POST", body: JSON.stringify({ library_id: Number(lib()), preset: preset() }) });
-      msg = r.skipped ? `Queued ${r.queued}, skipped ${r.skipped} (no input subtitles)` : `Queued ${r.queued}`;
+      msg = r.skipped ? `Queued ${r.queued}, skipped ${r.skipped} (none of the input subtitles)` : `Queued ${r.queued}`;
       refetch();
     }, () => msg);
   };
@@ -978,7 +969,7 @@ function Narration() {
           {(ov()?.jobs ?? []).filter((j) => j.status === "done").length} done ·{" "}
           {(ov()?.jobs ?? []).filter((j) => j.status === "failed").length} failed
         </p>
-        <For each={shownJobs()} fallback={<p class="muted">No jobs yet.</p>}>
+        <For each={jobs} fallback={<p class="muted">No jobs yet.</p>}>
           {(j) => (
             <div class="suspect" classList={{ running: busy(j.status) }}>
               <div>
@@ -1001,11 +992,6 @@ function Narration() {
             </div>
           )}
         </For>
-        <div class="row-btns">
-          <For each={hiddenJobs()}>
-            {([st, n]) => <button class="btn small" onClick={() => setLimit({ ...limit(), [st]: (limit()[st] ?? JOB_PAGE) + JOB_PAGE })}>Show more {st} ({n} hidden)</button>}
-          </For>
-        </div>
       </section>
     </>
   );

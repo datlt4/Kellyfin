@@ -846,8 +846,7 @@ pub async fn overview(State(st): State<AppState>, _a: Admin) -> ApiResult<Json<O
          FROM narration_jobs j JOIN items i ON i.id = j.item_id JOIN libraries l ON l.id = i.library_id
          ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'muxing' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END,
            CASE WHEN j.status IN ('queued', 'paused') THEN -j.priority ELSE 0 END,
-           CASE WHEN j.status IN ('queued', 'paused') THEN j.id ELSE -j.id END
-         LIMIT 5000",
+           CASE WHEN j.status IN ('queued', 'paused') THEN j.id ELSE -j.id END",
     )
     .fetch_all(&st.db)
     .await?;
@@ -918,7 +917,7 @@ pub struct QueueResult {
 /// Queues videos (or a whole library) with a pipeline. A failed or finished job is queued again and redone from the
 /// start (subtitles, translation, voices); one that is waiting, running or paused is left alone. A pipeline whose only
 /// source is a subtitle file skips (and counts in `skipped`) the items that have none of the subtitle languages it asks
-/// for — found the same way the claim finds them for the worker (external files beside the video, embedded text tracks).
+/// for (one with only some of them is queued: the worker drops the branches it has no subtitles for) — found the same way the claim finds them for the worker (external files beside the video, embedded text tracks).
 pub async fn queue(State(st): State<AppState>, a: Admin, Json(q): Json<Queue>) -> ApiResult<Json<QueueResult>> {
     let (name, graph) = preset(&st, q.preset.as_deref().unwrap_or("whisper")).await?;
     let summary = pipeline::validate(&graph, SUB_LANGS).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
@@ -946,10 +945,7 @@ pub async fn queue(State(st): State<AppState>, a: Admin, Json(q): Json<Queue>) -
             let p = path.clone();
             let tracks = tokio::task::spawn_blocking(move || crate::stream::subtitle_tracks(&p, &streams)).await.unwrap_or_default();
             let subs = sub_map(&path, tracks);
-            let missing = input_langs.iter().any(|l| match lang_code(l) {
-                Some(c) => !subs.contains_key(c),
-                None => true,
-            });
+            let missing = input_langs.iter().all(|l| lang_code(l).is_none_or(|c| !subs.contains_key(c)));
             if missing {
                 skipped += 1;
                 continue;
@@ -1018,10 +1014,7 @@ pub async fn input_check(State(st): State<AppState>, _a: Admin, Json(q): Json<In
             let p = path.clone();
             let tracks = tokio::task::spawn_blocking(move || crate::stream::subtitle_tracks(&p, &streams)).await.unwrap_or_default();
             let subs = sub_map(&path, tracks);
-            let missing = input_langs.iter().any(|l| match lang_code(l) {
-                Some(c) => !subs.contains_key(c),
-                None => true,
-            });
+            let missing = input_langs.iter().all(|l| lang_code(l).is_none_or(|c| !subs.contains_key(c)));
             if missing {
                 no_input.push(rel(&roots, &path));
             }

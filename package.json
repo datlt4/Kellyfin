@@ -2,7 +2,7 @@
   "name": "kellyfin",
   "private": true,
   "license": "MIT",
-  "version": "2.19.10",
+  "version": "2.19.11",
   "type": "module",
   "scripts": {
     "dev": "vite",
