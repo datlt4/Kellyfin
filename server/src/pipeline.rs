@@ -22,7 +22,8 @@ pub struct Node {
     pub kind: String,
     #[serde(default)]
     pub lang: String,
-    /// voice: "vieneu" (Vietnamese only) or "edge" (edge-tts, many languages).
+    /// voice: "vieneu" or "vifast" (Vietnamese only; ViFast hands its English words to VieNeu) or "edge" (edge-tts, many
+    /// languages).
     #[serde(default)]
     pub engine: String,
     /// voice: preset voice; empty = the default from Settings / for the language.
@@ -139,7 +140,7 @@ pub fn validate(g: &Graph, langs: &[&str]) -> Result<Summary, String> {
             "subtitle" | "translate" if !lang_ok => return Err(format!("{}: pick a language", n.kind)),
             "ocr" if !(n.crop == 0.0 || (0.05..=0.8).contains(&n.crop)) => return Err("OCR: the crop must be 5–80 % of the frame".into()),
             "ocr" if !(n.engine.is_empty() || n.engine == "easyocr" || n.engine == "openrouter") => return Err("OCR: pick easyocr or openrouter as the engine".into()),
-            "voice" if !matches!(n.engine.as_str(), "vieneu" | "edge") => return Err("voice: pick VieNeu or edge-tts".into()),
+            "voice" if !matches!(n.engine.as_str(), "vieneu" | "vifast" | "edge") => return Err("voice: pick VieNeu, ViFast or edge-tts".into()),
             "whisper" | "ocr" | "subtitle" | "translate" | "voice" | "mux" => {}
             k => return Err(format!("unknown node type {k:?}")),
         }
@@ -205,8 +206,9 @@ pub fn validate(g: &Graph, langs: &[&str]) -> Result<Summary, String> {
     let mut seen_langs = HashSet::new();
     for v in g.nodes.iter().filter(|n| n.kind == "voice") {
         let lang = lang_of(inputs[v.id.as_str()][0]);
-        if v.engine == "vieneu" && !lang.is_empty() && lang != "vi" {
-            return Err(format!("VieNeu reads Vietnamese only, this voice gets {lang}"));
+        if (v.engine == "vieneu" || v.engine == "vifast") && !lang.is_empty() && lang != "vi" {
+            let name = if v.engine == "vieneu" { "VieNeu" } else { "ViFast" };
+            return Err(format!("{name} reads Vietnamese only, this voice gets {lang}"));
         }
         if !lang.is_empty() && !seen_langs.insert(lang.clone()) {
             return Err(format!("two voices in {lang}: the video gets one track per language"));
@@ -249,6 +251,12 @@ mod tests {
         g.edges.retain(|(a, b)| !(a == "src" && b == "vvi"));
         g.edges.push(("zh".into(), "vvi".into()));
         assert!(validate(&g, LANGS).unwrap_err().contains("VieNeu"));
+        let (_, _, mut g) = builtins().remove(1);
+        g.nodes.iter_mut().filter(|n| n.id == "vvi").for_each(|n| n.engine = "vifast".into());
+        assert!(validate(&g, LANGS).is_ok());
+        g.edges.retain(|(a, b)| !(a == "src" && b == "vvi"));
+        g.edges.push(("zh".into(), "vvi".into()));
+        assert!(validate(&g, LANGS).unwrap_err().contains("ViFast"));
         let (_, _, mut g) = builtins().remove(1);
         g.nodes[0].also = vec!["fr".into()];
         assert!(validate(&g, LANGS).unwrap_err().contains("OCR reads"));

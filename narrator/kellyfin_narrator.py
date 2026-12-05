@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 import uuid
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from difflib import SequenceMatcher
@@ -390,7 +391,21 @@ class VieNeu:
                     f.write(chunk)
 
 
-def tts_vi(base, srt, voice, dest, on_progress):
+VIENEU_CHUNK = 32  # lines per VieNeu call: one GPU batch
+
+
+def write_wav(path, a):
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(a.tobytes())
+
+
+def vieneu_lines(base, cues, voice, voice_dir, on_progress):
+    """VieNeu reads every line into its own clip (<voice_dir>/<i>.wav). Neither VieNeu backend fits a line to its slot
+    (the GPU one pushes the next lines later, the CPU one lays them over each other), so the lines go in on a padded
+    timeline, a slot far longer than the line can take, and are cut back out; place_lines() fits them."""
     try:
         vn = VieNeu(base)
         voices = vn.voices()
@@ -402,7 +417,82 @@ def tts_vi(base, srt, voice, dest, on_progress):
         raise JobError("VieNeu has no model loaded (load it in its web UI)")
     if voice not in voices:
         raise JobError(f"VieNeu has no voice {voice!r}; it offers: {', '.join(voices)}")
-    vn.speak(srt, voice, dest, on_progress)
+    todo = [(i, c[2]) for i, c in enumerate(cues) if speakable(c[2])]
+    srt, wav = os.path.join(voice_dir, "chunk.srt"), os.path.join(voice_dir, "chunk.wav")
+    for k in range(0, len(todo), VIENEU_CHUNK):
+        part = todo[k:k + VIENEU_CHUNK]
+        at, t = [], 0.0
+        for _, text in part:
+            at.append(t)
+            t += max(8.0, 0.3 * len(text))  # VieNeu reads ~15 characters a second: room for 3x that
+        write_srt([(a, a + 1, text) for a, (_, text) in zip(at, part)], srt)
+        vn.speak(srt, voice, wav, lambda f, k=k, m=len(part): on_progress((k + f * m) / len(todo)))
+        r = subprocess.run(["ffmpeg", "-v", "error", "-i", wav, "-f", "s16le", "-ac", "1", "-ar", str(SR), "-"],
+                           capture_output=True, check=True)
+        x = np.frombuffer(r.stdout[: len(r.stdout) // 2 * 2], dtype=np.int16)
+        for (i, _), a, b in zip(part, at, at[1:] + [t]):
+            clip = x[int(a * SR): int(b * SR)]
+            loud = np.flatnonzero(np.abs(clip.astype(np.int32)) > 64)
+            if len(loud):  # the slot's silent tail cut off, 50 ms of the voice's own decay kept
+                write_wav(os.path.join(voice_dir, f"{i:05}.wav"), clip[: loud[-1] + 1 + SR // 20])
+        on_progress(min(k + VIENEU_CHUNK, len(todo)) / len(todo))
+
+
+VIFAST_VOICE = "Ngọc Huyền"  # ViFast's only voice; VieNeu reads ViFast's English words in the same one
+VIFAST_PARALLEL = 4
+
+
+def vieneu_say(base, text):
+    """One short piece read by VieNeu, as wav bytes."""
+    with tempfile.TemporaryDirectory() as d:
+        srt, wav = os.path.join(d, "en.srt"), os.path.join(d, "en.wav")
+        write_srt([(0.0, 1.0, text)], srt)
+        VieNeu(base).speak(srt, VIFAST_VOICE, wav, lambda f: None)
+        with open(wav, "rb") as f:
+            return f.read()
+
+
+def vifast_line(base, text, out):
+    """One line with ViFast; English words it cannot read go to VieNeu in the same voice and are joined back seamlessly
+    (NextKloud's TTS does the same). The split or VieNeu failing: ViFast reads the whole line."""
+    def call(path, body):
+        r = requests.post(f"{base}/vifast{path}", json=body, timeout=600)
+        r.raise_for_status()
+        return r
+
+    wav = None
+    try:
+        runs = call("/split", {"text": text}).json()["runs"]
+        if any(k == "en" for k, _ in runs):
+            parts = [{"wav": base64.b64encode(vieneu_say(base, t) if k == "en" else call("/synthesize", {"text": t}).content).decode(),
+                      "text": t, "kind": k} for k, t in runs]
+            wav = call("/join", {"parts": parts}).content
+    except Exception:
+        wav = None
+    with open(out, "wb") as f:
+        f.write(wav or call("/synthesize", {"text": text}).content)
+
+
+def vifast_lines(base, cues, voice_dir, on_progress):
+    """ViFast reads every line into its own clip (<voice_dir>/<i>.wav), a few at once."""
+    todo = [(i, c[2]) for i, c in enumerate(cues) if speakable(c[2])]
+    done, failed = [0], []
+
+    def one(i, text):
+        try:
+            vifast_line(base, text, os.path.join(voice_dir, f"{i:05}.wav"))
+        except Exception as e:
+            failed.append((text, e))
+        done[0] += 1
+        if done[0] % 20 == 0:
+            on_progress(done[0] / len(todo))
+
+    with ThreadPoolExecutor(VIFAST_PARALLEL) as pool:
+        list(pool.map(lambda p: one(*p), todo))
+    if len(failed) > max(3, len(todo) // 10):
+        raise JobError(f"ViFast failed on {len(failed)} of {len(todo)} lines, e.g. {failed[0][0][:40]!r}: {failed[0][1]}")
+    if failed:
+        log(f"ViFast skipped {len(failed)} lines: {[t[:30] for t, _ in failed]}")
 
 
 def speakable(text):
@@ -523,28 +613,9 @@ def tts_edge(cues, voice, duration, dest, tmp, on_progress, sequential=False, tl
         raise JobError(f"edge-tts failed on {len(failed)} of {len(todo)} lines, e.g. {failed[0][:40]!r}")
     if failed:
         log(f"edge-tts skipped {len(failed)} lines: {[t[:30] for t in failed]}")
-    # Every cue on one 48 kHz stereo timeline as long as the video.
-    def decode(mp3):
-        r = subprocess.run(["ffmpeg", "-v", "error", "-i", mp3, "-f", "s16le", "-ac", "2", "-ar", str(SR), "-"],
-                           capture_output=True)
-        return r.stdout if r.returncode == 0 else b""
-
-    def atempo_chain(speed):
-        parts = []
-        while speed > 2.0:
-            parts.append("atempo=2.0")
-            speed /= 2.0
-        parts.append(f"atempo={speed:.3f}")
-        return ",".join(parts)
-
-    def decode_sped(mp3, speed):
-        r = subprocess.run(["ffmpeg", "-v", "error", "-i", mp3, "-filter:a", atempo_chain(speed),
-                            "-f", "s16le", "-ac", "2", "-ar", str(SR), "-"], capture_output=True)
-        return r.stdout if r.returncode == 0 else b""
-
     # A truncated mp3 (the stream broke off) is made again once; still bad, the line stays silent.
     redo = [(i, c[2]) for i, c in enumerate(cues) if os.path.isfile(os.path.join(voice_dir, f"{i:05}.mp3"))
-            and not decode(os.path.join(voice_dir, f"{i:05}.mp3"))]
+            and not decode_pcm(os.path.join(voice_dir, f"{i:05}.mp3"))]
     if redo:
         log(f"edge-tts: {len(redo)} truncated lines, making them again")
 
@@ -552,13 +623,38 @@ def tts_edge(cues, voice, duration, dest, tmp, on_progress, sequential=False, tl
             await asyncio.gather(*(synth(t, os.path.join(voice_dir, f"{i:05}.mp3")) for i, t in redo), return_exceptions=True)
 
         asyncio.run(again())
+    unreadable = place_lines(cues, lambda i: os.path.join(voice_dir, f"{i:05}.mp3"), duration, dest, sequential)
+    if unreadable and len(failed) + len(unreadable) > max(3, len(todo) // 10):
+        raise JobError(f"edge-tts gave no usable audio for {len(failed) + len(unreadable)} of {len(todo)} lines")
+
+
+def decode_pcm(path, speed=1.0):
+    """48 kHz stereo s16 of an audio file, sped up `speed` times with atempo; b"" when ffmpeg cannot read it."""
+    af = []
+    if speed != 1.0:
+        parts = []
+        while speed > 2.0:
+            parts.append("atempo=2.0")
+            speed /= 2.0
+        parts.append(f"atempo={speed:.3f}")
+        af = ["-filter:a", ",".join(parts)]
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", path, *af, "-f", "s16le", "-ac", "2", "-ar", str(SR), "-"],
+                       capture_output=True)
+    return r.stdout if r.returncode == 0 else b""
+
+
+def place_lines(cues, clip, duration, dest, sequential=False, who="edge-tts"):
+    """Every line's clip (`clip(i)`, its audio file) at the line's start on one 48 kHz stereo timeline as long as the
+    video; `sequential`: one line after the other (an audio lesson has no picture to keep time with). A clip longer than
+    its slot (next start - this start) is sped up with atempo to fit, never slowed down. Returns the lines left silent
+    because their clip could not be read."""
     unreadable, placed, cursor = [], [], 0
     sped_n, sped_max = 0, 1.0
     for i, (start, _, text) in enumerate(cues):
-        mp3 = os.path.join(voice_dir, f"{i:05}.mp3")
-        if not os.path.isfile(mp3):
+        path = clip(i)
+        if not os.path.isfile(path):
             continue
-        pcm = decode(mp3)
+        pcm = decode_pcm(path)
         if not pcm:
             unreadable.append(text)
             continue
@@ -574,7 +670,7 @@ def tts_edge(cues, voice, duration, dest, tmp, on_progress, sequential=False, tl
             dur = len(a) / 2 / SR
             if dur > window > 0:
                 speed = dur / window
-                fast = decode_sped(mp3, speed)
+                fast = decode_pcm(path, speed)
                 if fast:
                     fa = np.frombuffer(fast[: len(fast) // 4 * 4], dtype=np.int16).astype(np.int32)
                     maxn = int(window * SR) * 2
@@ -585,19 +681,18 @@ def tts_edge(cues, voice, duration, dest, tmp, on_progress, sequential=False, tl
                     sped_max = max(sped_max, speed)
             placed.append((int(start * SR) * 2, a))
     if sped_n and not sequential:
-        log(f"edge-tts: {sped_n} of {len(cues)} lines sped up to fit their slot (max {sped_max:.2f}x)")
+        log(f"{who}: {sped_n} of {len(cues)} lines sped up to fit their slot (max {sped_max:.2f}x)")
+    if unreadable:
+        log(f"{who} audio unreadable for {len(unreadable)} lines (left silent): {[t[:30] for t in unreadable]}")
     buf = np.zeros(cursor if sequential else int((duration + 1) * SR) * 2, dtype=np.int32)
     for off, a in placed:
         n = max(0, min(len(a), len(buf) - off))
         buf[off: off + n] += a[:n]
-    if unreadable:
-        log(f"edge-tts audio unreadable for {len(unreadable)} lines (left silent): {[t[:30] for t in unreadable]}")
-        if len(failed) + len(unreadable) > max(3, len(todo) // 10):
-            raise JobError(f"edge-tts gave no usable audio for {len(failed) + len(unreadable)} of {len(todo)} lines")
     pcm = np.clip(buf, -32767, 32767).astype(np.int16).tobytes()
     mp3 = ["-ac", "1", "-b:a", "80k"] if dest.endswith(".mp3") else []
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "s16le", "-ac", "2", "-ar", str(SR), "-i", "-", *mp3, dest],
                    input=pcm, check=True)
+    return unreadable
 
 
 def to_flac(voice, dest):
@@ -1089,7 +1184,7 @@ def process(job):
         def speak(n, lang, cues):
             wav = os.path.join(tmp, f"{lang}.voice.wav")
             if audio_only:
-                if n.get("engine") == "vieneu":
+                if n.get("engine") in ("vieneu", "vifast"):
                     raise JobError("an audio lesson is read by edge-tts: set the voice node to edge-tts")
                 voice = n.get("voice") or (job["voice_zh"] if lang == "zh" else EDGE_VOICES.get(lang))
                 if not voice:
@@ -1102,13 +1197,19 @@ def process(job):
                 log(f"job {jid}: {lang} audio uploaded ({os.path.getsize(mp3) >> 20} MB)")
                 done[3] += 1
                 return
-            if n.get("engine") == "vieneu":
-                label = "Reading vi aloud (VieNeu)"
-                srt = os.path.join(tmp, f"{lang}.voice.srt")
-                write_srt(cues, srt)
-                with exclusive("vieneu", 3, "Waiting for VieNeu (another video is being read)"):
+            if n.get("engine") in ("vieneu", "vifast"):
+                lines_dir = os.path.join(tmp, f"{lang}.lines")
+                os.makedirs(lines_dir, exist_ok=True)
+                if n["engine"] == "vieneu":
+                    label = "Reading vi aloud (VieNeu)"
+                    with exclusive("vieneu", 3, "Waiting for VieNeu (another video is being read)"):
+                        step(3, label)
+                        vieneu_lines(base, cues, n.get("voice") or job["voice_vi"], lines_dir, lambda f, label=label: step(3, label, f))
+                else:
+                    label = "Reading vi aloud (ViFast, English words by VieNeu)"
                     step(3, label)
-                    tts_vi(base, srt, n.get("voice") or job["voice_vi"], wav, lambda f, label=label: step(3, label, f))
+                    vifast_lines(base, cues, lines_dir, lambda f, label=label: step(3, label, f))
+                place_lines(cues, lambda i: os.path.join(lines_dir, f"{i:05}.wav"), duration, wav, who=n["engine"])
             else:
                 voice = n.get("voice") or (job["voice_zh"] if lang == "zh" else EDGE_VOICES.get(lang))
                 if not voice:
@@ -1182,6 +1283,10 @@ def health():
         voices.extend(VieNeu(FILMSUB).voices())
         return bool(voices), f"{len(voices)} voices" if voices else "no model loaded"
 
+    def vifast_ok():
+        requests.post(f"{FILMSUB}/vifast/split", json={"text": "xin chào"}, timeout=8).raise_for_status()
+        return True, VIFAST_VOICE
+
     def edge_ok():
         if now - _report["edge_at"] >= 300 or _report["edge"] is None:
             import edge_tts
@@ -1203,7 +1308,8 @@ def health():
 
     checks = [probe("Whisper (subtitles)", whisper_ok), probe("EasyOCR (burned-in subtitles)", ocr_ok),
               probe("Argos (translation)", argos_ok),
-              probe("VieNeu (Vietnamese voice)", vieneu_ok), probe("edge-tts (Chinese voice, Internet)", edge_ok),
+              probe("VieNeu (Vietnamese voice)", vieneu_ok), probe("ViFast (Vietnamese voice)", vifast_ok),
+              probe("edge-tts (Chinese voice, Internet)", edge_ok),
               probe("OpenRouter (free vision OCR)", openrouter_ok)]
     _report.update(at=now, checks=checks, voices=voices)
     return checks, voices

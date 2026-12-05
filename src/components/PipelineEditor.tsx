@@ -211,8 +211,10 @@ export default function PipelineEditor(props: {
                   <Show when={n().type === "voice"}>
                     <Select value={n().engine ?? "edge"} disabled={ro()} onChange={(v) => patch(n().id, { engine: v, voice: "" })} options={[
                       { value: "vieneu", label: "VieNeu (Vietnamese)" },
+                      { value: "vifast", label: "ViFast (Vietnamese, English words by VieNeu)" },
                       { value: "edge", label: "edge-tts (any language)" },
                     ]} />
+                    <Show when={n().engine !== "vifast"} fallback={<span class="muted small">Ngọc Huyền</span>}>
                     <Show
                       when={(n().engine === "vieneu" ? props.voices : edgeFor(n()))?.length}
                       fallback={<input value={n().voice ?? ""} disabled={ro()} placeholder="default voice" onChange={(e) => patch(n().id, { voice: e.currentTarget.value.trim() })} />}
@@ -221,6 +223,7 @@ export default function PipelineEditor(props: {
                         { value: "", label: n().engine === "vieneu" ? "Default (Settings)" : "Default for the language" },
                         ...((n().engine === "vieneu" ? props.voices : edgeFor(n())) ?? []).map((v) => ({ value: v, label: v })),
                       ]} />
+                    </Show>
                     </Show>
                   </Show>
                   <Show when={n().type === "mux"}><span class="muted small">One audio track per voice, over the ducked original sound</span></Show>
