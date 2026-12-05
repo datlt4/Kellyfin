@@ -289,6 +289,42 @@ def dedupe(cues, similar=0.6, window=3, gap=10.0):
     return out
 
 
+def levenshtein(a, b):
+    if len(a) < len(b):
+        a, b = b, a
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+REPEAT_SIMILAR = 0.7  # "Alex" / "Aiex": 1 - 1/4 = 0.75
+REPEAT_GAP = 1.0  # seconds between the two lines at most
+
+
+def merge_repeats(cues):
+    """The "dedup" node: OCR reads one caption a little differently from frame to frame, so a line comes out two or
+    three times in a row. Neighbours whose text (lowercased, punctuation dropped) has a Levenshtein similarity
+    1 - dist / max(len) >= REPEAT_SIMILAR and that are at most REPEAT_GAP apart become one line spanning both, with
+    the longer text."""
+    def norm(t):
+        return " ".join(re.sub(r"[^\w\s]", " ", t.lower()).split())
+
+    out = []
+    for s, e, t in cues:
+        if out:
+            ps, pe, pt = out[-1]
+            a, b = norm(pt), norm(t)
+            if s - pe <= REPEAT_GAP and a and b and 1 - levenshtein(a, b) / max(len(a), len(b)) >= REPEAT_SIMILAR:
+                out[-1] = (ps, max(pe, e), t if len(b) > len(a) else pt)
+                continue
+        out.append((s, e, t))
+    return out
+
+
 def argos_code(base, lang):
     """Argos' code for a language ("zh" is "zh-Hans" there); a clear error when no model is loaded for it."""
     codes = [l["code"] for l in need(base, "/translate/languages", "Argos").json()]
@@ -1084,9 +1120,10 @@ def process(job):
 
     uploaded = set()
 
-    def keep(lang, cues):
-        """Subtitles made here go next to the video, replacing the ones already there."""
-        if lang not in uploaded:
+    def keep(lang, cues, again=False):
+        """Subtitles made here go next to the video, replacing the ones already there (`again`: a dedup node's cleaned
+        lines replace what an earlier node uploaded)."""
+        if again or lang not in uploaded:
             path = os.path.join(tmp, f"{lang}.srt")
             write_srt(cues, path)
             kf_upload(jid, f"{lang}.srt", path)
@@ -1140,6 +1177,11 @@ def process(job):
             log(f"job {jid}: OCR found {len(cues)} {lang} lines")
             texts[nid] = (lang, cues)
             keep(lang, cues)
+        elif kind == "dedup":
+            src, cues = produce(feeds[nid][0])
+            texts[nid] = (src, merge_repeats(cues))
+            log(f"job {jid}: {len(cues) - len(texts[nid][1])} repeated {src} lines merged")
+            keep(src, texts[nid][1], again=True)
         elif kind == "translate":
             src, cues = produce(feeds[nid][0])
             if lang == src:
@@ -1162,7 +1204,7 @@ def process(job):
         for nid in order:
             if nid in dead:
                 continue
-            if nodes[nid]["type"] == "translate" or (nodes[nid]["type"] in ("whisper", "ocr") and nid not in used):
+            if nodes[nid]["type"] == "translate" or (nodes[nid]["type"] in ("whisper", "ocr", "dedup") and nid not in used):
                 produce(nid)
         # The voices (say Vietnamese and Chinese) are read aloud at the same time.
         plan = []

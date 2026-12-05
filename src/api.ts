@@ -77,7 +77,7 @@ export type NarrationConfig = { voice_vi: string; voice_zh: string; lessons: str
 /** A narration pipeline (server: pipeline.rs). */
 export type PipeNode = {
   id: string;
-  type: "whisper" | "ocr" | "subtitle" | "translate" | "voice" | "mux";
+  type: "whisper" | "ocr" | "subtitle" | "dedup" | "translate" | "voice" | "mux";
   lang?: string;
   engine?: string;
   voice?: string;

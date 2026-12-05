@@ -21,19 +21,20 @@ const TITLES: Record<PipeNode["type"], string> = {
   whisper: "Whisper (speech → subtitles)",
   ocr: "OCR (burned-in subtitles)",
   subtitle: "Video's own subtitles",
+  dedup: "Remove repeats (near-identical lines)",
   translate: "Translate (Argos)",
   voice: "Voice (TTS)",
   mux: "Mux into the video",
 };
 const SOURCES = ["whisper", "ocr", "subtitle"];
-const makesSubs = (t: string) => SOURCES.includes(t) || t === "translate";
-const takesInput = (t: string) => t === "translate" || t === "voice" || t === "mux";
+const makesSubs = (t: string) => SOURCES.includes(t) || t === "translate" || t === "dedup";
+const takesInput = (t: string) => t === "translate" || t === "dedup" || t === "voice" || t === "mux";
 
 /** Whether `from` may feed `to` (the server applies the same rules). */
 function fits(from: PipeNode, to: PipeNode) {
   if (from.id === to.id) return false;
   if (to.type === "mux") return from.type === "voice";
-  return (to.type === "translate" || to.type === "voice") && makesSubs(from.type);
+  return (to.type === "translate" || to.type === "dedup" || to.type === "voice") && makesSubs(from.type);
 }
 
 export default function PipelineEditor(props: {
@@ -139,7 +140,7 @@ export default function PipelineEditor(props: {
       <div class="pipe-palette">
         <Show when={!ro()}>
           <span class="muted small">Add:</span>
-          <For each={["whisper", "ocr", "subtitle", "translate", "voice", "mux"] as PipeNode["type"][]}>
+          <For each={["whisper", "ocr", "subtitle", "dedup", "translate", "voice", "mux"] as PipeNode["type"][]}>
             {(t) => <button type="button" class="btn small" onClick={() => add(t)}>{TITLES[t].split(" (")[0]}</button>}
           </For>
         </Show>
@@ -226,6 +227,7 @@ export default function PipelineEditor(props: {
                     </Show>
                     </Show>
                   </Show>
+                  <Show when={n().type === "dedup"}><span class="muted small">Neighbouring lines ≥ 70 % alike (Levenshtein, lowercase, no punctuation) and ≤ 1 s apart become one; the subtitle file is rewritten</span></Show>
                   <Show when={n().type === "mux"}><span class="muted small">One audio track per voice, over the ducked original sound</span></Show>
                 </div>
               </div>
