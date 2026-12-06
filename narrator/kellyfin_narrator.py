@@ -303,13 +303,16 @@ def levenshtein(a, b):
 
 REPEAT_SIMILAR = 0.7  # "Alex" / "Aiex": 1 - 1/4 = 0.75
 REPEAT_GAP = 1.0  # seconds between the two lines at most
+PART_GAP = 0.5  # a two-line caption read half first: the half, then the whole line, back to back
+PART_MIN = 6  # characters of the half at least
 
 
 def merge_repeats(cues):
     """The "dedup" node: OCR reads one caption a little differently from frame to frame, so a line comes out two or
     three times in a row. Neighbours whose text (lowercased, punctuation dropped) has a Levenshtein similarity
     1 - dist / max(len) >= REPEAT_SIMILAR and that are at most REPEAT_GAP apart become one line spanning both, with
-    the longer text."""
+    the longer text; so do neighbours at most PART_GAP apart where one text holds the other (a two-line caption OCR
+    first read one line of)."""
     def norm(t):
         return " ".join(re.sub(r"[^\w\s]", " ", t.lower()).split())
 
@@ -318,7 +321,9 @@ def merge_repeats(cues):
         if out:
             ps, pe, pt = out[-1]
             a, b = norm(pt), norm(t)
-            if s - pe <= REPEAT_GAP and a and b and 1 - levenshtein(a, b) / max(len(a), len(b)) >= REPEAT_SIMILAR:
+            alike = s - pe <= REPEAT_GAP and a and b and 1 - levenshtein(a, b) / max(len(a), len(b)) >= REPEAT_SIMILAR
+            part = s - pe <= PART_GAP and min(len(a), len(b)) >= PART_MIN and (a in b or b in a)
+            if alike or part:
                 out[-1] = (ps, max(pe, e), t if len(b) > len(a) else pt)
                 continue
         out.append((s, e, t))
