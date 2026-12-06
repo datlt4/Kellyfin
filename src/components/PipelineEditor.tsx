@@ -213,9 +213,10 @@ export default function PipelineEditor(props: {
                     <Select value={n().engine ?? "edge"} disabled={ro()} onChange={(v) => patch(n().id, { engine: v, voice: "" })} options={[
                       { value: "vieneu", label: "VieNeu (Vietnamese)" },
                       { value: "vifast", label: "ViFast (Vietnamese, English words by VieNeu)" },
+                      { value: "zerotts", label: "ZeroTTS (Vietnamese, PC GPU only)" },
                       { value: "edge", label: "edge-tts (any language)" },
                     ]} />
-                    <Show when={n().engine !== "vifast"} fallback={<span class="muted small">Ngọc Huyền</span>}>
+                    <Show when={n().engine !== "vifast" && n().engine !== "zerotts"} fallback={<span class="muted small">{n().engine === "zerotts" ? "Mai Chi" : "Ngọc Huyền"}</span>}>
                     <Show
                       when={(n().engine === "vieneu" ? props.voices : edgeFor(n()))?.length}
                       fallback={<input value={n().voice ?? ""} disabled={ro()} placeholder="default voice" onChange={(e) => patch(n().id, { voice: e.currentTarget.value.trim() })} />}

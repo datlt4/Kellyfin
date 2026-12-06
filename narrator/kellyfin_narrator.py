@@ -89,7 +89,7 @@ def synth_google(text, tl, out):
 
 # One video at a time in each of these (they are heavy), so while one video is read aloud (edge-tts, mostly waiting
 # for the Internet) the next can already be in OCR, Whisper or translation.
-RES = {name: threading.Lock() for name in ("whisper", "ocr", "translate", "vieneu")}
+RES = {name: threading.Lock() for name in ("whisper", "ocr", "translate", "vieneu", "zerotts")}
 # edge-tts lines in flight, over every video and voice at once: Microsoft refuses a flood of connections.
 EDGE_SLOTS = threading.Semaphore(EDGE_PARALLEL)
 
@@ -512,6 +512,34 @@ def vifast_line(base, text, out):
         wav = None
     with open(out, "wb") as f:
         f.write(wav or call("/synthesize", {"text": text}).content)
+
+
+ZEROTTS_VOICE = "maichi"  # Mai Chi
+
+
+def zerotts_lines(base, cues, voice_dir, on_progress):
+    """ZeroTTS (Mai Chi; only on the PC's GPU, film-sub's nginx has no other machine for it) reads every line into its
+    own clip (<voice_dir>/<i>.wav), one after the other: the server reads one piece at a time anyway."""
+    try:
+        requests.get(f"{base}/zerotts/health", timeout=8).raise_for_status()
+    except Exception as e:
+        raise JobError(f"ZeroTTS (the PC's GPU) does not answer: {e}") from e
+    todo = [(i, c[2]) for i, c in enumerate(cues) if speakable(c[2])]
+    failed = []
+    for n, (i, text) in enumerate(todo, 1):
+        try:
+            r = requests.post(f"{base}/zerotts/synthesize", json={"text": text, "voice": ZEROTTS_VOICE}, timeout=900)
+            r.raise_for_status()
+            with open(os.path.join(voice_dir, f"{i:05}.wav"), "wb") as f:
+                f.write(r.content)
+        except Exception as e:
+            failed.append((text, e))
+        if n % 10 == 0:
+            on_progress(n / len(todo))
+    if len(failed) > max(3, len(todo) // 10):
+        raise JobError(f"ZeroTTS failed on {len(failed)} of {len(todo)} lines, e.g. {failed[0][0][:40]!r}: {failed[0][1]}")
+    if failed:
+        log(f"ZeroTTS skipped {len(failed)} lines: {[t[:30] for t, _ in failed]}")
 
 
 def vifast_lines(base, cues, voice_dir, on_progress):
@@ -1231,7 +1259,7 @@ def process(job):
         def speak(n, lang, cues):
             wav = os.path.join(tmp, f"{lang}.voice.wav")
             if audio_only:
-                if n.get("engine") in ("vieneu", "vifast"):
+                if n.get("engine") in ("vieneu", "vifast", "zerotts"):
                     raise JobError("an audio lesson is read by edge-tts: set the voice node to edge-tts")
                 voice = n.get("voice") or (job["voice_zh"] if lang == "zh" else EDGE_VOICES.get(lang))
                 if not voice:
@@ -1244,7 +1272,7 @@ def process(job):
                 log(f"job {jid}: {lang} audio uploaded ({os.path.getsize(mp3) >> 20} MB)")
                 done[3] += 1
                 return
-            if n.get("engine") in ("vieneu", "vifast"):
+            if n.get("engine") in ("vieneu", "vifast", "zerotts"):
                 lines_dir = os.path.join(tmp, f"{lang}.lines")
                 os.makedirs(lines_dir, exist_ok=True)
                 if n["engine"] == "vieneu":
@@ -1252,6 +1280,11 @@ def process(job):
                     with exclusive("vieneu", 3, "Waiting for VieNeu (another video is being read)"):
                         step(3, label)
                         vieneu_lines(base, cues, n.get("voice") or job["voice_vi"], lines_dir, lambda f, label=label: step(3, label, f))
+                elif n["engine"] == "zerotts":
+                    label = "Reading vi aloud (ZeroTTS Mai Chi, PC GPU)"
+                    with exclusive("zerotts", 3, "Waiting for ZeroTTS (another video is being read)"):
+                        step(3, label)
+                        zerotts_lines(base, cues, lines_dir, lambda f, label=label: step(3, label, f))
                 else:
                     label = "Reading vi aloud (ViFast, English words by VieNeu)"
                     step(3, label)
@@ -1334,6 +1367,10 @@ def health():
         requests.post(f"{FILMSUB}/vifast/split", json={"text": "xin chào"}, timeout=8).raise_for_status()
         return True, VIFAST_VOICE
 
+    def zerotts_ok():
+        j = requests.get(f"{FILMSUB}/zerotts/health", timeout=8).json()
+        return True, f"Mai Chi on {j.get('provider', '?')}"
+
     def edge_ok():
         if now - _report["edge_at"] >= 300 or _report["edge"] is None:
             import edge_tts
@@ -1356,6 +1393,7 @@ def health():
     checks = [probe("Whisper (subtitles)", whisper_ok), probe("EasyOCR (burned-in subtitles)", ocr_ok),
               probe("Argos (translation)", argos_ok),
               probe("VieNeu (Vietnamese voice)", vieneu_ok), probe("ViFast (Vietnamese voice)", vifast_ok),
+              probe("ZeroTTS (Vietnamese voice, PC GPU)", zerotts_ok),
               probe("edge-tts (Chinese voice, Internet)", edge_ok),
               probe("OpenRouter (free vision OCR)", openrouter_ok)]
     _report.update(at=now, checks=checks, voices=voices)
