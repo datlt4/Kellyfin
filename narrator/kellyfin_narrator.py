@@ -20,6 +20,7 @@ compose's nginx), WORKER_NAME, POLL_SECONDS (15), WORK_DIR, TRANSLATE_WORKERS (6
 import asyncio
 import base64
 import contextlib
+import io
 import json
 import os
 import re
@@ -443,10 +444,55 @@ def write_wav(path, a):
         w.writeframes(a.tobytes())
 
 
+VIENEU3_PARALLEL = 16  # the PC's VieNeu lite has 16 seats
+
+
+def vieneu3_has(base, voice):
+    """The PC's VieNeu v3 Turbo lite (film-sub nginx /vieneu3/) is up and has this voice."""
+    try:
+        return voice in requests.get(f"{base}/vieneu3/v1/voices", timeout=5).json()["voices"]
+    except Exception:
+        return False
+
+
+def vieneu3_pcm(base, text, voice):
+    """One line from VieNeu lite, as 48 kHz mono int16 samples."""
+    r = requests.post(f"{base}/vieneu3/v1/audio/speech", json={"input": text, "voice": voice, "response_format": "pcm"},
+                      timeout=600)
+    r.raise_for_status()
+    return np.frombuffer(r.content[: len(r.content) // 2 * 2], dtype=np.int16)
+
+
+def vieneu3_lines(base, todo, voice, voice_dir, on_progress):
+    """Every line its own request, 16 at once (one per seat)."""
+    def one(item):
+        i, text = item
+        try:
+            write_wav(os.path.join(voice_dir, f"{i:05}.wav"), vieneu3_pcm(base, text, voice))
+        except Exception as e:
+            return text, e
+
+    failed = []
+    with ThreadPoolExecutor(VIENEU3_PARALLEL) as ex:
+        for n, err in enumerate(ex.map(one, todo), 1):
+            if err:
+                failed.append(err)
+            if n % 16 == 0:
+                on_progress(n / len(todo))
+    if len(failed) > max(3, len(todo) // 10):
+        raise JobError(f"VieNeu lite failed on {len(failed)} of {len(todo)} lines, e.g. {failed[0][0][:40]!r}: {failed[0][1]}")
+    if failed:
+        log(f"VieNeu lite skipped {len(failed)} lines: {[t[:30] for t, _ in failed]}")
+
+
 def vieneu_lines(base, cues, voice, voice_dir, on_progress):
-    """VieNeu reads every line into its own clip (<voice_dir>/<i>.wav). Neither VieNeu backend fits a line to its slot
+    """VieNeu reads every line into its own clip (<voice_dir>/<i>.wav): the PC's lite server when it is up, otherwise
+    the Gradio one (mini CPU). Neither Gradio VieNeu backend fits a line to its slot
     (the GPU one pushes the next lines later, the CPU one lays them over each other), so the lines go in on a padded
     timeline, a slot far longer than the line can take, and are cut back out; place_lines() fits them."""
+    todo = [(i, c[2]) for i, c in enumerate(cues) if speakable(c[2])]
+    if vieneu3_has(base, voice):
+        return vieneu3_lines(base, todo, voice, voice_dir, on_progress)
     try:
         vn = VieNeu(base)
         voices = vn.voices()
@@ -458,7 +504,6 @@ def vieneu_lines(base, cues, voice, voice_dir, on_progress):
         raise JobError("VieNeu has no model loaded (load it in its web UI)")
     if voice not in voices:
         raise JobError(f"VieNeu has no voice {voice!r}; it offers: {', '.join(voices)}")
-    todo = [(i, c[2]) for i, c in enumerate(cues) if speakable(c[2])]
     srt, wav = os.path.join(voice_dir, "chunk.srt"), os.path.join(voice_dir, "chunk.wav")
     for k in range(0, len(todo), VIENEU_CHUNK):
         part = todo[k:k + VIENEU_CHUNK]
@@ -484,7 +529,15 @@ VIFAST_PARALLEL = 4
 
 
 def vieneu_say(base, text):
-    """One short piece read by VieNeu, as wav bytes."""
+    """One short piece read by VieNeu (lite on the PC, else Gradio), as wav bytes."""
+    if vieneu3_has(base, VIFAST_VOICE):
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SR)
+            w.writeframes(vieneu3_pcm(base, text, VIFAST_VOICE).tobytes())
+        return buf.getvalue()
     with tempfile.TemporaryDirectory() as d:
         srt, wav = os.path.join(d, "en.srt"), os.path.join(d, "en.wav")
         write_srt([(0.0, 1.0, text)], srt)
