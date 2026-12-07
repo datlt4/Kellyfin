@@ -46,14 +46,32 @@ function PlayerView(props: { id: string }) {
   const [menu, setMenu] = createSignal<"subs" | "subs2" | "audio" | "quality" | "speed" | null>(null);
   const [rate, setRateSignal] = createSignal(Number(localStorage.getItem("rate")) || 1);
   // defaultPlaybackRate survives the src swaps of remux restarts and quality changes.
+  // Some engines (notably the Linux app's WebKitGTK) silently ignore playbackRate:
+  // after a change, verify the picture actually advances at the new rate and say so.
+  let rateProbe: { r: number; t0: number; c0: number } | null = null;
   function setRate(r: number) {
     setRateSignal(r);
-    video.defaultPlaybackRate = r;
-    video.playbackRate = r;
+    rateFixes = 0;
+    rateProbe = r === 1 ? null : { r, t0: -1, c0: 0 };
     try {
       localStorage.setItem("rate", String(r));
     } catch {}
+    applyRate();
   }
+  // The element can drop back to 1× on its own (src swaps, hls.js error recovery,
+  // engine quirks): push the chosen rate back in.
+  let rateFixes = 0;
+  function applyRate() {
+    if (!video) return;
+    const r = rate();
+    video.defaultPlaybackRate = r;
+    if (video.playbackRate !== r) video.playbackRate = r;
+  }
+  // onRateChange fights back a few times if something resets the speed, then gives up.
+  const onRateChange = () => {
+    if (!video || video.playbackRate === rate()) { rateFixes = 0; return; }
+    if (rateFixes++ < 5) applyRate();
+  };
   const stepRate = (dir: number) => {
     const i = SPEEDS.indexOf(rate());
     setRate(SPEEDS[Math.min(SPEEDS.length - 1, Math.max(0, (i < 0 ? SPEEDS.indexOf(1) : i) + dir))]);
@@ -87,6 +105,7 @@ function PlayerView(props: { id: string }) {
     const it = item()!;
     const gen = ++loadGen;
     pendingAt = at;
+    rateProbe = null; // new stream, re-arm the speed check on next setRate
     setError("");
     setWaiting(true);
     hls?.destroy();
@@ -113,6 +132,7 @@ function PlayerView(props: { id: string }) {
       if (canCopyAudio(it, audio())) q.copy_audio = "true";
       video.src = mediaUrl(`/items/${it.id}/remux`, q);
     }
+    applyRate();
     video.play().catch(() => setPlaying(false));
   }
 
@@ -143,6 +163,7 @@ function PlayerView(props: { id: string }) {
     hls = h;
     h.on(Hls.Events.MANIFEST_PARSED, () => {
       h.currentLevel = levelOf(p);
+      applyRate();
       video.play().catch(() => setPlaying(false));
     });
     h.on(Hls.Events.LEVEL_SWITCHED, (_e, d) => {
@@ -207,6 +228,7 @@ function PlayerView(props: { id: string }) {
   function seek(t: number) {
     t = Math.max(0, Math.min(t, Math.max(0, duration() - 1)));
     setTime(t);
+    if (rateProbe) rateProbe.t0 = -1; // position jump invalidates the speed sample
     if (casting()) return castSeek(t);
     if (mode() !== "remux") {
       video.currentTime = t;
@@ -365,7 +387,11 @@ function PlayerView(props: { id: string }) {
   // While casting, the controls drive the TV instead of the local <video>.
   const casting = () => castDevice() !== null;
   const isPlaying = () => (casting() ? !remotePaused() : playing());
-  const toggle = () => (casting() ? castToggle() : video.paused ? video.play().catch(() => {}) : video.pause());
+  const toggle = () => {
+    if (casting()) return castToggle();
+    if (video.paused) video.play().catch(() => {});
+    else video.pause();
+  };
 
   /** What the TV should fetch: the original MP4 when every Chromecast decodes it, else an H.264 transcode. */
   function castMedia() {
@@ -504,6 +530,21 @@ function PlayerView(props: { id: string }) {
     const tick = () => {
       const t = casting() ? remoteTime() : now();
       if (scrub() === null) setTime(t);
+      // Speed check: if the engine ignored our rate, the picture crawls at ~1x
+      // (or stalls) instead of advancing at r. Tell the user instead of lying.
+      if (rateProbe && playing() && !waiting() && scrub() === null && !casting() && !video.seeking) {
+        const c = performance.now();
+        if (rateProbe.t0 < 0) { rateProbe.t0 = t; rateProbe.c0 = c; }
+        else if (t - rateProbe.t0 > 1) {
+          const actual = (t - rateProbe.t0) / ((c - rateProbe.c0) / 1000);
+          if (actual < rateProbe.r * 0.5) {
+            setHud({ kind: "speed", v: 0, note: `${speedLabel(rateProbe.r)} • not supported on this device` });
+            clearTimeout(hudTimer);
+            hudTimer = window.setTimeout(() => setHud(null), 3000);
+          }
+          rateProbe = null;
+        }
+      }
       const text = cueAt(cues(), t);
       if (text !== cue()) setCue(text);
       const text2 = cueAt(cues2(), t);
@@ -566,7 +607,7 @@ function PlayerView(props: { id: string }) {
         preload="auto"
         poster={item() && !audioOnly() ? img(item()!, "l") : undefined}
         onPlay={() => { setPlaying(true); keepPlaying(true); poke(); }}
-        onPause={() => { setPlaying(false); keepPlaying(false); setUi(true); report(); }}
+        onPause={() => { setPlaying(false); keepPlaying(false); setUi(true); rateProbe = null; report(); }}
         onWaiting={() => {
           // The playlist's last segment can promise a few ms more than the encode holds; iOS then waits forever.
           if (duration() - now() < 2) {
@@ -581,7 +622,8 @@ function PlayerView(props: { id: string }) {
         onCanPlay={() => setWaiting(false)}
         onSeeked={() => report()}
         onVolumeChange={() => { setVolume(video.volume); setMuted(video.muted); }}
-        onLoadedData={() => (video.playbackRate = rate())}
+        onLoadedData={() => applyRate()}
+        onRateChange={onRateChange}
         onLoadedMetadata={() => {
           measure();
           if (pendingSkip > 0.3) video.currentTime = pendingSkip;
