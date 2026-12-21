@@ -48,6 +48,10 @@ A self-hosted replacement for Jellyfin, written from scratch:
 On the mini PC:
 
 - Compose project: `/home/mini/Software/kellyfin/` (`docker-compose.yml` + `.env` with `KELLYFIN_TAG=latest`).
+  Since 2026-12-22 the `kellyfin` service runs with `network_mode: host` and `KELLYFIN_ADDR=0.0.0.0:${KELLYFIN_PORT:-8024}`
+  (owner's choice, so Settings → YouTube reaches MeTube at `http://127.0.0.1:8022`; host port 8080 is fs-nginx). It is no
+  longer on the compose network: the narrator reaches it through `KELLYFIN_URL` (a LAN IP) as before. IPv4 only now.
+  Backup of the previous compose: `docker-compose.yml.bak_before_hostnet`.
 - Data (SQLite DB, images, transcode scratch): `/mnt/das_8tb/kellyfin_volume/data`.
 - Jellyfin export used for the migration: `/mnt/das_8tb/kellyfin_volume/jellyfin-export/`.
 - Kellyfin listens on **:8024** (→ container :8080). Jellyfin was retired on 2026-10-20: container, image,
