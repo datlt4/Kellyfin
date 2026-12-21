@@ -173,7 +173,11 @@ impl Scanner {
             let (db, sem, dst) = (db.clone(), sem.clone(), images::dir(images, "item", id));
             set.spawn(async move {
                 let _p = sem.acquire().await;
-                match images::from_video(&path, duration, crop.as_deref(), &dst).await {
+                let made = match sidecar_image(&path) {
+                    Some(img) => images::from_file(&img, &dst).await,
+                    None => images::from_video(&path, duration, crop.as_deref(), &dst).await,
+                };
+                match made {
                     Ok(color) => {
                         let _ = sqlx::query("UPDATE items SET image_ver = ?, color = ? WHERE id = ?")
                             .bind(util::now())
@@ -212,6 +216,12 @@ async fn auto_narrate(db: &SqlitePool, new_items: Vec<(i64, Vec<i64>)>) {
             Err(e) => tracing::warn!("library {lib}: narration of new videos not queued: {}", e.1),
         }
     }
+}
+
+/// An image beside the video with its name ("<name>.jpg", e.g. a YouTube thumbnail from MeTube) is its thumbnail.
+fn sidecar_image(video: &str) -> Option<PathBuf> {
+    let p = Path::new(video);
+    ["jpg", "jpeg", "png", "webp"].iter().map(|ext| p.with_extension(ext)).find(|i| i.is_file())
 }
 
 pub(crate) struct FileInfo {
@@ -522,6 +532,19 @@ mod tests {
         };
         assert_eq!(names(false), ["001 A.mp4", "005 D.mp3"]);
         assert_eq!(names(true), ["001 A.mp4", "003 B.en.srt", "004 C.srt", "005 D.mp3"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn finds_sidecar_image() {
+        let d = std::env::temp_dir().join(format!("kellyfin-sidecar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["Ep 1.5 A.mp4", "Ep 1.5 A.jpg", "B.mkv", "B.en.jpg"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        assert_eq!(sidecar_image(d.join("Ep 1.5 A.mp4").to_str().unwrap()), Some(d.join("Ep 1.5 A.jpg")));
+        assert_eq!(sidecar_image(d.join("B.mkv").to_str().unwrap()), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

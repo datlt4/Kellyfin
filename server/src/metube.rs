@@ -204,6 +204,9 @@ pub struct Download {
     subs: Vec<String>,
     #[serde(default)]
     sub_mode: String,
+    /// YouTube's thumbnail beside each video ("<name>.jpg"), used by the scan as the video's image.
+    #[serde(default)]
+    thumbnail: bool,
 }
 
 pub async fn download(State(st): State<AppState>, a: Admin, Json(d): Json<Download>) -> ApiResult<Json<i64>> {
@@ -260,6 +263,9 @@ pub async fn download(State(st): State<AppState>, a: Admin, Json(d): Json<Downlo
             })
         })
         .collect();
+    if d.thumbnail {
+        steps.push(json!({ "url": link, "download_type": "thumbnail", "format": "jpg", "quality": "best", "folder": folder, "auto_start": true }));
+    }
     steps.push(json!({
         "url": link, "download_type": "video", "codec": d.codec, "format": "mp4", "quality": d.quality,
         "folder": folder, "auto_start": true,
@@ -281,8 +287,9 @@ pub async fn download(State(st): State<AppState>, a: Admin, Json(d): Json<Downlo
 
 /// One /add request; a subtitle language fails with its name in the message.
 async fn send(base: &str, body: &Value) -> anyhow::Result<()> {
-    let what = match body["subtitle_language"].as_str() {
-        Some(lang) if body["download_type"] == "captions" => format!("subtitles {lang}"),
+    let what = match (body["download_type"].as_str(), body["subtitle_language"].as_str()) {
+        (Some("captions"), Some(lang)) => format!("subtitles {lang}"),
+        (Some(kind), _) => kind.to_owned(),
         _ => "video".to_owned(),
     };
     call(base, "add", Some(body.clone()), 300).await.with_context(|| what)?;

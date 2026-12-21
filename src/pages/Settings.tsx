@@ -1057,6 +1057,7 @@ function YouTube() {
   const [top, setTop] = createSignal(false);
   const [subs, setSubs] = createSignal("");
   const [subMode, setSubMode] = createSignal("prefer_manual");
+  const [thumb, setThumb] = createSignal(true);
   const target = () => (folder() === NEW ? newFolder().trim().replace(/^\/+|\/+$/g, "") : folder());
   // The library already holding the folder is picked for it; else a new one named after the folder.
   // A memo: the overview refreshes every 3 s and must not reset the library picked by hand.
@@ -1088,7 +1089,7 @@ function YouTube() {
           body: JSON.stringify({
             url: url().trim(), quality: quality(), codec: codec(), folder: target(),
             library_id: lib() === NEW ? null : Number(lib()), library_name: lib() === NEW ? libName().trim() : null,
-            preset: preset(), top: top(), subs: subs().split(/[\s,]+/).filter(Boolean), sub_mode: subMode(),
+            preset: preset(), top: top(), subs: subs().split(/[\s,]+/).filter(Boolean), sub_mode: subMode(), thumbnail: thumb(),
           }),
         });
         setUrl("");
@@ -1162,6 +1163,10 @@ function YouTube() {
         <Show when={subs().trim()}>
           <label>Subtitle kind<Select value={subMode()} onChange={setSubMode} options={SUB_MODES} /></label>
         </Show>
+        <label class="check">
+          <input type="checkbox" checked={thumb()} onChange={(e) => setThumb(e.currentTarget.checked)} />
+          YouTube thumbnail as the video's image
+        </label>
         <p class="muted small">A playlist goes into a sub-folder named after it. Auto subtitles are YouTube's speech recognition (or its machine translation).</p>
         <button class="btn primary" disabled={sending() || !url().trim() || !ov() || !!ov()!.error}>{sending() ? "Sending…" : "Download"}</button>
         <dlAct.Note />
@@ -1172,7 +1177,7 @@ function YouTube() {
           <For each={ov()?.downloads} fallback={<p class="muted">Nothing yet.</p>}>
             {(d) => {
               const failed = () => d.state === "done" && d.status !== "finished";
-              const kind = () => (d.type === "captions" ? `Subtitles ${d.lang}` : d.type === "video" ? (d.quality === "best" ? "Best" : `${d.quality}p`) : d.type);
+              const kind = () => (d.type === "captions" ? `Subtitles ${d.lang}` : d.type === "thumbnail" ? "Thumbnail" : d.type === "video" ? (d.quality === "best" ? "Best" : `${d.quality}p`) : d.type);
               return (
                 <div class="dl-row" classList={{ failed: failed() }}>
                   <div class="dl-main">
