@@ -33,10 +33,13 @@ pub fn is_srt(p: &str) -> bool {
     p.len() > 4 && p[p.len() - 4..].eq_ignore_ascii_case(".srt")
 }
 
-/// "Lesson 1.en" -> ("Lesson 1", Some("en")); anything else is returned whole.
+/// "Lesson 1.en" -> ("Lesson 1", Some("en")); a suffixed tag counts too ("en-orig" from YouTube, "zh-Hans", "pt-BR");
+/// anything else is returned whole.
 pub fn split_lang(stem: &str) -> (&str, Option<&str>) {
     match stem.rsplit_once('.') {
-        Some((base, l)) if !base.is_empty() && LANG_TAGS.contains(&l.to_ascii_lowercase().as_str()) => (base, Some(l)),
+        Some((base, l)) if !base.is_empty() && LANG_TAGS.contains(&l.split('-').next().unwrap_or("").to_ascii_lowercase().as_str()) => {
+            (base, Some(l))
+        }
         _ => (stem, None),
     }
 }
@@ -150,6 +153,9 @@ mod tests {
         assert_eq!(split_lang("001 Intro.en"), ("001 Intro", Some("en")));
         assert_eq!(split_lang("Dr.Who"), ("Dr.Who", None));
         assert_eq!(split_lang("en"), ("en", None));
+        assert_eq!(split_lang("Ep 16.en-orig"), ("Ep 16", Some("en-orig")));
+        assert_eq!(split_lang("Ep 16.zh-Hans"), ("Ep 16", Some("zh-Hans")));
+        assert_eq!(split_lang("Spider-Man.No-Way"), ("Spider-Man.No-Way", None));
         assert!(is_srt("/a/b.EN.SRT") && !is_srt("/a/b.mp3") && is_audio(Path::new("/a/b.MP3")));
     }
 

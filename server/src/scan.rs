@@ -521,7 +521,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("kellyfin-walk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        for f in ["001 A.en.srt", "001 A.mp4", "003 B.en.srt", "003 B.vi.srt", "004 C.srt", "005 D.mp3", "005 D.en.srt"] {
+        for f in ["001 A.en.srt", "001 A.en-orig.srt", "001 A.mp4", "003 B.en.srt", "003 B.vi.srt", "004 C.srt", "005 D.mp3", "005 D.en.srt"] {
             std::fs::write(d.join(f), "x").unwrap();
         }
         let roots = [d.to_string_lossy().into_owned()];
