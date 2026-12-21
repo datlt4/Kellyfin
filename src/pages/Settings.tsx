@@ -1099,9 +1099,6 @@ function YouTube() {
       }
     }, "Sent to MeTube — the library is scanned when the folder's downloads finish");
   };
-  const status = (d: MetubeOverview["downloads"][number]) =>
-    d.state === "done" ? (d.status === "finished" ? "✓ done" : `✗ ${d.error || d.msg || d.status}`)
-      : d.state === "waiting" ? "waiting" : `${d.percent != null ? `${Math.round(d.percent)}%` : ""} ${d.status ?? ""}`.trim();
   return (
     <>
       <form class="panel form" onSubmit={saveConf}>
@@ -1171,17 +1168,34 @@ function YouTube() {
       </form>
       <section class="panel">
         <h2>MeTube downloads</h2>
-        <For each={ov()?.downloads} fallback={<p class="muted">Nothing yet.</p>}>
-          {(d) => (
-            <div class="path-row">
-              <span>
-                <b>{d.title || d.url}</b>
-                <span class="muted small"> · {d.folder || "/"}{d.type === "captions" ? ` · subtitles ${d.lang}` : d.type === "video" ? ` · ${d.quality}` : ""}</span>
-              </span>
-              <span class={d.state === "done" ? (d.status === "finished" ? "ok small" : "error small") : "muted small"}>{status(d)}</span>
-            </div>
-          )}
-        </For>
+        <div class="dl-list">
+          <For each={ov()?.downloads} fallback={<p class="muted">Nothing yet.</p>}>
+            {(d) => {
+              const failed = () => d.state === "done" && d.status !== "finished";
+              const kind = () => (d.type === "captions" ? `Subtitles ${d.lang}` : d.type === "video" ? (d.quality === "best" ? "Best" : `${d.quality}p`) : d.type);
+              return (
+                <div class="dl-row" classList={{ failed: failed() }}>
+                  <div class="dl-main">
+                    <div class="dl-title" title={d.title || d.url}>{d.title || d.url}</div>
+                    <div class="dl-meta">
+                      <span class="dl-chip">{kind()}</span>
+                      <span class="dl-folder" title={d.folder || "/"}>📁 {d.folder || "/"}</span>
+                    </div>
+                    <Show when={failed() && (d.error || d.msg)}>
+                      <div class="dl-error" title={d.error || d.msg || ""}>{d.error || d.msg}</div>
+                    </Show>
+                    <Show when={d.state === "downloading"}>
+                      <div class="dl-bar"><div style={{ width: `${d.percent ?? 0}%` }} /></div>
+                    </Show>
+                  </div>
+                  <span class={`dl-status ${failed() ? "bad" : d.state === "done" ? "good" : ""}`}>
+                    {failed() ? "Failed" : d.state === "done" ? "Done" : d.state === "waiting" ? "Waiting" : d.percent != null ? `${Math.round(d.percent)}%` : d.status || "Starting"}
+                  </span>
+                </div>
+              );
+            }}
+          </For>
+        </div>
       </section>
     </>
   );
