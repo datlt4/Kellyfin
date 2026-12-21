@@ -1,9 +1,9 @@
 import { A, Navigate, useParams } from "@solidjs/router";
-import { createEffect, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import {
   activeServer, api, ApiError, appVersion, fmtClock, img, isTauri, refreshUser, serverVersion, upload, user,
-  checkNarration, type Info, type Lib, type LibRow, type NarrationConfig, type NarrationInputCheck, type PipeGraph, type Preset, type NarrationOverview, type ScanStatus, type UpscaleOverview, type UserRow, type OpenRouterModel, type OpenRouterState,
+  checkNarration, type Info, type Lib, type LibRow, type MetubeOverview, type NarrationConfig, type NarrationInputCheck, type PipeGraph, type Preset, type NarrationOverview, type ScanStatus, type UpscaleOverview, type UserRow, type OpenRouterModel, type OpenRouterState,
 } from "../api";
 import FolderPicker from "../components/FolderPicker";
 import PipelineEditor from "../components/PipelineEditor";
@@ -412,9 +412,19 @@ function Users() {
 
 // ---------- Libraries ----------
 
+const QUEUE_PLACES = [{ value: "end", label: "End — after the waiting jobs" }, { value: "top", label: "Top — before the waiting jobs" }];
+
+/** "" = no pipeline; the options for a library's narration of new videos. */
+function presetOptions(presets?: Preset[]) {
+  return [{ value: "", label: "None" }, ...(presets ?? []).map((p) => ({ value: p.id, label: p.name }))];
+}
+
 function LibraryEditor(props: { lib?: LibRow; onDone: () => void }) {
   const [name, setName] = createSignal(props.lib?.name ?? "");
   const [paths, setPaths] = createSignal<string[]>(props.lib?.paths ?? []);
+  const [presets] = createResource(() => api<Preset[]>("/admin/narration/presets"));
+  const [preset, setPreset] = createSignal(props.lib?.narration_preset ?? "");
+  const [top, setTop] = createSignal(props.lib?.narration_top ?? false);
   const [picking, setPicking] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
   const act = useAction();
@@ -424,7 +434,7 @@ function LibraryEditor(props: { lib?: LibRow; onDone: () => void }) {
     setSaving(true);
     act.run(async () => {
       try {
-        const body = JSON.stringify({ name: name(), paths: paths() });
+        const body = JSON.stringify({ name: name(), paths: paths(), narration_preset: preset(), narration_top: top() });
         if (props.lib) await api(`/admin/libraries/${props.lib.id}`, { method: "PATCH", body });
         else await api("/admin/libraries", { method: "POST", body });
       } catch (err) {
@@ -465,6 +475,13 @@ function LibraryEditor(props: { lib?: LibRow; onDone: () => void }) {
         </For>
         <button type="button" class="btn small" onClick={() => setPicking(true)}>+ Add folder</button>
       </div>
+      <label>Narration pipeline for new videos
+        <Select value={preset()} onChange={setPreset} options={presetOptions(presets())} />
+      </label>
+      <Show when={preset()}>
+        <label>Place in the narration queue<Select value={top() ? "top" : "end"} onChange={(v) => setTop(v === "top")} options={QUEUE_PLACES} /></label>
+      </Show>
+      <p class="muted small">Every video a scan finds new in this library is queued with it ({props.lib ? "videos already in the library are not; use Narration on the library's page for them" : "on adding, that is every video in the folders"}).</p>
       <div class="row-btns">
         <button class="btn primary" disabled={saving()}>{props.lib ? "Save" : saving() ? "Adding…" : "Add and scan"}</button>
         <button type="button" class="btn" onClick={props.onDone}>Cancel</button>
@@ -997,6 +1014,179 @@ function Narration() {
   );
 }
 
+// ---------- YouTube (MeTube) ----------
+
+const QUALITIES = ["best", "2160", "1440", "1080", "720", "480", "360"].map((q) => ({ value: q, label: q === "best" ? "Best" : `${q}p` }));
+const CODECS = [["auto", "Auto"], ["h264", "H.264 (plays everywhere)"], ["h265", "H.265 (HEVC)"], ["av1", "AV1"], ["vp9", "VP9"]].map(([value, label]) => ({ value, label }));
+const SUB_MODES = [["prefer_manual", "Prefer manual (else auto)"], ["prefer_auto", "Prefer auto"], ["manual_only", "Manual only"], ["auto_only", "Auto only"]].map(([value, label]) => ({ value, label }));
+const NEW = "\u0000new";
+
+function YouTube() {
+  const [ov, { refetch }] = createResource(() => api<MetubeOverview>("/admin/metube"));
+  const [libs, { refetch: reLibs }] = createResource(() => api<LibRow[]>("/admin/libraries"));
+  const [presets] = createResource(() => api<Preset[]>("/admin/narration/presets"));
+  const timer = setInterval(() => refetch(), 3000);
+  onCleanup(() => clearInterval(timer));
+  const [conf, setConf] = createSignal({ url: "", dir: "" });
+  let filled = false;
+  createEffect(on(ov, (o) => {
+    if (o && !filled) {
+      filled = true;
+      setConf({ url: o.url, dir: o.dir });
+    }
+  }));
+  const [picking, setPicking] = createSignal(false);
+  const cfgAct = useAction();
+  const saveConf = (e: Event) => {
+    e.preventDefault();
+    cfgAct.run(async () => { await api("/admin/metube", { method: "PUT", body: JSON.stringify(conf()) }); refetch(); }, "Saved");
+  };
+  const cookies = async () => {
+    const f = await pickFile(".txt,text/plain");
+    if (f) cfgAct.run(async () => { await upload("/admin/metube/cookies", f); refetch(); }, "Cookies uploaded");
+  };
+
+  const [url, setUrl] = createSignal("");
+  const [quality, setQuality] = createSignal("1080");
+  const [codec, setCodec] = createSignal("h264");
+  const [folder, setFolder] = createSignal("");
+  const [newFolder, setNewFolder] = createSignal("");
+  const [lib, setLib] = createSignal(NEW);
+  const [libName, setLibName] = createSignal("");
+  const [preset, setPreset] = createSignal("");
+  const [top, setTop] = createSignal(false);
+  const [subs, setSubs] = createSignal("");
+  const [subMode, setSubMode] = createSignal("prefer_manual");
+  const target = () => (folder() === NEW ? newFolder().trim().replace(/^\/+|\/+$/g, "") : folder());
+  // The library already holding the folder is picked for it; else a new one named after the folder.
+  // A memo: the overview refreshes every 3 s and must not reset the library picked by hand.
+  const dir = createMemo(() => ov()?.dir);
+  createEffect(on([folder, newFolder, libs, dir], () => {
+    const d = dir();
+    if (!d) return;
+    const full = target() ? `${d}/${target()}` : d;
+    const owner = (libs() ?? []).find((l) => l.paths.some((p) => full === p || full.startsWith(`${p}/`)));
+    setLib(owner ? String(owner.id) : NEW);
+    if (!owner) setLibName(target().split("/").pop() || "YouTube");
+  }));
+  // The pipeline shown is the library's own; changing it changes the library's.
+  createEffect(on(lib, (id) => {
+    const l = (libs() ?? []).find((l) => String(l.id) === id);
+    setPreset(l?.narration_preset ?? "");
+    setTop(l?.narration_top ?? false);
+  }));
+  const dlAct = useAction();
+  const [sending, setSending] = createSignal(false);
+  const download = (e: Event) => {
+    e.preventDefault();
+    if (sending()) return;
+    setSending(true);
+    dlAct.run(async () => {
+      try {
+        await api("/admin/metube/download", {
+          method: "POST",
+          body: JSON.stringify({
+            url: url().trim(), quality: quality(), codec: codec(), folder: target(),
+            library_id: lib() === NEW ? null : Number(lib()), library_name: lib() === NEW ? libName().trim() : null,
+            preset: preset(), top: top(), subs: subs().split(/[\s,]+/).filter(Boolean), sub_mode: subMode(),
+          }),
+        });
+        setUrl("");
+        reLibs();
+        refetch();
+      } finally {
+        setSending(false);
+      }
+    }, "Sent to MeTube — the library is scanned when the folder's downloads finish");
+  };
+  const status = (d: MetubeOverview["downloads"][number]) =>
+    d.state === "done" ? (d.status === "finished" ? "✓ done" : `✗ ${d.error || d.msg || d.status}`)
+      : d.state === "waiting" ? "waiting" : `${d.percent != null ? `${Math.round(d.percent)}%` : ""} ${d.status ?? ""}`.trim();
+  return (
+    <>
+      <form class="panel form" onSubmit={saveConf}>
+        <h2>YouTube <span class="tag">MeTube</span></h2>
+        <p class="muted">
+          Videos and playlists are downloaded by MeTube into its folder, which this server must also see; when MeTube has
+          nothing left for the chosen folder, the library is scanned and its new videos are narrated with the library's pipeline.
+        </p>
+        <label>MeTube address<input value={conf().url} placeholder="http://192.168.1.15:8022" onInput={(e) => setConf({ ...conf(), url: e.currentTarget.value })} /></label>
+        <label>MeTube's download folder, as this server sees it
+          <div class="path-row">
+            <input value={conf().dir} placeholder="/metube_volume" onInput={(e) => setConf({ ...conf(), dir: e.currentTarget.value })} />
+            <button type="button" class="btn small" onClick={() => setPicking(true)}>Browse</button>
+          </div>
+        </label>
+        <div class="row-btns">
+          <button class="btn primary">Save</button>
+          <Show when={ov()?.url}>
+            <button type="button" class="btn" onClick={cookies}>Upload cookies.txt</button>
+            <Show when={ov()?.has_cookies}>
+              <button type="button" class="btn" onClick={() => cfgAct.run(async () => { await api("/admin/metube/cookies", { method: "DELETE" }); refetch(); }, "Cookies removed")}>Remove cookies</button>
+            </Show>
+          </Show>
+        </div>
+        <Show when={ov()}>
+          {(o) => (
+            <p class={o().error ? "error" : "ok"}>
+              {o().error ? `MeTube: ${o().error}` : `✓ MeTube answers · ${o().has_cookies ? "cookies set" : "no cookies (age-restricted or members-only videos need them)"}`}
+            </p>
+          )}
+        </Show>
+        <cfgAct.Note />
+        <Show when={picking()}>
+          <FolderPicker start={conf().dir || "/"} onClose={() => setPicking(false)} onPick={(p) => { setConf({ ...conf(), dir: p }); setPicking(false); }} />
+        </Show>
+      </form>
+      <form class="panel form" onSubmit={download}>
+        <h2>Download</h2>
+        <label>Video or playlist link<input value={url()} placeholder="https://www.youtube.com/watch?v=… or …/playlist?list=…" onInput={(e) => setUrl(e.currentTarget.value)} /></label>
+        <label>Resolution<Select value={quality()} onChange={setQuality} options={QUALITIES} /></label>
+        <label>Codec<Select value={codec()} onChange={setCodec} options={CODECS} /></label>
+        <label>Folder
+          <Select value={folder()} onChange={setFolder} options={[{ value: "", label: "(the MeTube folder itself)" }, ...(ov()?.folders ?? []).map((f) => ({ value: f, label: f })), { value: NEW, label: "+ New folder…" }]} />
+        </label>
+        <Show when={folder() === NEW}>
+          <label>New folder name<input value={newFolder()} placeholder="Channel name/Playlist" onInput={(e) => setNewFolder(e.currentTarget.value)} /></label>
+        </Show>
+        <label>Library
+          <Select value={lib()} onChange={setLib} options={[{ value: NEW, label: "+ New library from this folder" }, ...(libs() ?? []).map((l) => ({ value: String(l.id), label: l.name }))]} />
+        </label>
+        <Show when={lib() === NEW}>
+          <label>New library name<input value={libName()} onInput={(e) => setLibName(e.currentTarget.value)} /></label>
+        </Show>
+        <label>Narration pipeline for the library's new videos
+          <Select value={preset()} onChange={setPreset} options={presetOptions(presets())} />
+        </label>
+        <Show when={preset()}>
+          <label>Place in the narration queue<Select value={top() ? "top" : "end"} onChange={(v) => setTop(v === "top")} options={QUEUE_PLACES} /></label>
+        </Show>
+        <label>Subtitles to download (language codes)<input value={subs()} placeholder="en, vi, zh-Hans — empty for none" onInput={(e) => setSubs(e.currentTarget.value)} /></label>
+        <Show when={subs().trim()}>
+          <label>Subtitle kind<Select value={subMode()} onChange={setSubMode} options={SUB_MODES} /></label>
+        </Show>
+        <p class="muted small">A playlist goes into a sub-folder named after it. Auto subtitles are YouTube's speech recognition (or its machine translation).</p>
+        <button class="btn primary" disabled={sending() || !url().trim() || !ov() || !!ov()!.error}>{sending() ? "Sending…" : "Download"}</button>
+        <dlAct.Note />
+      </form>
+      <section class="panel">
+        <h2>MeTube downloads</h2>
+        <For each={ov()?.downloads} fallback={<p class="muted">Nothing yet.</p>}>
+          {(d) => (
+            <div class="path-row">
+              <span>
+                <b>{d.title || d.url}</b>
+                <span class="muted small"> · {d.folder || "/"}{d.type === "captions" ? ` · subtitles ${d.lang}` : d.type === "video" ? ` · ${d.quality}` : ""}</span>
+              </span>
+              <span class={d.state === "done" ? (d.status === "finished" ? "ok small" : "error small") : "muted small"}>{status(d)}</span>
+            </div>
+          )}
+        </For>
+      </section>
+    </>
+  );
+}
+
 const TABS = [
   { id: "profile", label: "Profile", admin: false, view: Profile },
   { id: "dashboard", label: "Dashboard", admin: true, view: Dashboard },
@@ -1005,6 +1195,7 @@ const TABS = [
   { id: "playback", label: "Playback", admin: true, view: Playback },
   { id: "upscale", label: "AI upscale", admin: true, view: Upscale },
   { id: "narration", label: "Narration", admin: true, view: Narration },
+  { id: "youtube", label: "YouTube", admin: true, view: YouTube },
 ];
 
 export default function Settings() {

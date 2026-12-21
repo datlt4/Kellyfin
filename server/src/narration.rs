@@ -890,14 +890,14 @@ pub struct Queue {
 }
 
 /// A preset by id: built-in ones by name, saved ones by number. (name, graph)
-async fn preset(st: &AppState, id: &str) -> ApiResult<(String, pipeline::Graph)> {
+pub async fn preset(db: &sqlx::SqlitePool, id: &str) -> ApiResult<(String, pipeline::Graph)> {
     if let Some((_, name, g)) = pipeline::builtins().into_iter().find(|(b, ..)| *b == id) {
         return Ok((name.into(), g));
     }
     let n: i64 = id.parse().map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "unknown pipeline"))?;
     let (name, graph): (String, String) = sqlx::query_as("SELECT name, graph FROM narration_presets WHERE id = ?")
         .bind(n)
-        .fetch_optional(&st.db)
+        .fetch_optional(db)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown pipeline"))?;
     Ok((name, serde_json::from_str(&graph).map_err(anyhow::Error::from)?))
@@ -909,9 +909,9 @@ fn pipeline_has_media_source(g: &pipeline::Graph) -> bool {
 
 #[derive(Serialize)]
 pub struct QueueResult {
-    queued: u64,
+    pub queued: u64,
     /// Videos (or lessons) the pipeline has no input subtitles for; they were skipped, not queued.
-    skipped: u64,
+    pub skipped: u64,
 }
 
 /// Queues videos (or a whole library) with a pipeline. A failed or finished job is queued again and redone from the
@@ -919,14 +919,22 @@ pub struct QueueResult {
 /// source is a subtitle file skips (and counts in `skipped`) the items that have none of the subtitle languages it asks
 /// for (one with only some of them is queued: the worker drops the branches it has no subtitles for) — found the same way the claim finds them for the worker (external files beside the video, embedded text tracks).
 pub async fn queue(State(st): State<AppState>, a: Admin, Json(q): Json<Queue>) -> ApiResult<Json<QueueResult>> {
-    let (name, graph) = preset(&st, q.preset.as_deref().unwrap_or("whisper")).await?;
-    let summary = pipeline::validate(&graph, SUB_LANGS).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
-    let graph_value = graph.clone();
-    let graph = serde_json::to_string(&graph).map_err(anyhow::Error::from)?;
     let mut ids = q.item_ids;
     if let Some(lib) = q.library_id {
         ids.extend(sqlx::query_scalar::<_, i64>("SELECT id FROM items WHERE library_id = ? ORDER BY sort_title, id").bind(lib).fetch_all(&st.db).await?);
     }
+    Ok(Json(queue_items(&st.db, q.preset.as_deref().unwrap_or("whisper"), ids, a.0.id, false).await?))
+}
+
+/// The queueing behind `queue`, also used by a scan for the new videos of a library with a narration pipeline.
+/// `top`: the jobs go before every waiting one (as the queue's Top button), else after them.
+pub async fn queue_items(db: &sqlx::SqlitePool, preset_id: &str, ids: Vec<i64>, user: i64, top: bool) -> ApiResult<QueueResult> {
+    let priority: i64 =
+        if top { sqlx::query_scalar("SELECT COALESCE(MAX(priority), 0) + 1 FROM narration_jobs").fetch_one(db).await? } else { 0 };
+    let (name, graph) = preset(db, preset_id).await?;
+    let summary = pipeline::validate(&graph, SUB_LANGS).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    let graph_value = graph.clone();
+    let graph = serde_json::to_string(&graph).map_err(anyhow::Error::from)?;
     let now = util::now();
     let mut added = 0;
     // A lesson without a video has nothing to transcribe or read off the picture: only subtitle sources fit.
@@ -935,7 +943,7 @@ pub async fn queue(State(st): State<AppState>, a: Admin, Json(q): Json<Queue>) -
     let must_have_input = !input_langs.is_empty() && only_subs;
     let mut skipped = 0u64;
     for id in ids {
-        let row: Option<(String, Option<String>)> = sqlx::query_as("SELECT path, streams FROM items WHERE id = ?").bind(id).fetch_optional(&st.db).await?;
+        let row: Option<(String, Option<String>)> = sqlx::query_as("SELECT path, streams FROM items WHERE id = ?").bind(id).fetch_optional(db).await?;
         let Some((path, streams)) = row else { continue };
         if audio_only(&path) && !only_subs {
             continue;
@@ -952,10 +960,10 @@ pub async fn queue(State(st): State<AppState>, a: Admin, Json(q): Json<Queue>) -
             }
         }
         added += sqlx::query(
-            "INSERT INTO narration_jobs (item_id, source, langs, preset, pipeline, created_at, updated_at, user_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
+            "INSERT INTO narration_jobs (item_id, source, langs, preset, pipeline, created_at, updated_at, user_id, priority) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)
              ON CONFLICT (item_id) DO UPDATE SET status = 'queued', source = excluded.source, langs = excluded.langs,
                preset = excluded.preset, pipeline = excluded.pipeline, stage = 0, step = NULL, progress = 0, error = NULL,
-               priority = 0, updated_at = excluded.updated_at, user_id = excluded.user_id
+               priority = excluded.priority, updated_at = excluded.updated_at, user_id = excluded.user_id
              WHERE narration_jobs.status IN ('failed', 'done')",
         )
         .bind(id)
@@ -964,12 +972,13 @@ pub async fn queue(State(st): State<AppState>, a: Admin, Json(q): Json<Queue>) -
         .bind(&name)
         .bind(&graph)
         .bind(now)
-        .bind(a.0.id)
-        .execute(&st.db)
+        .bind(user)
+        .bind(priority)
+        .execute(db)
         .await?
         .rows_affected();
     }
-    Ok(Json(QueueResult { queued: added, skipped }))
+    Ok(QueueResult { queued: added, skipped })
 }
 
 #[derive(Deserialize)]
@@ -1002,7 +1011,7 @@ fn rel(roots: &[String], path: &str) -> String {
 /// What queueing with this pipeline would do: which videos lack its input subtitles (skipped), and which subtitle files
 /// have no video or audio file (a lesson outputs audio only). Both lists are relative to the library's folders.
 pub async fn input_check(State(st): State<AppState>, _a: Admin, Json(q): Json<InputCheck>) -> ApiResult<Json<InputCheckResult>> {
-    let (_name, graph) = preset(&st, q.preset.as_deref().unwrap_or("whisper")).await?;
+    let (_name, graph) = preset(&st.db, q.preset.as_deref().unwrap_or("whisper")).await?;
     let input_langs: Vec<String> = graph.nodes.iter().filter(|n| n.kind == "subtitle").map(|n| n.lang.clone()).collect();
     let only_subs = !pipeline_has_media_source(&graph);
     let roots: Vec<String> = sqlx::query_scalar("SELECT path FROM library_paths WHERE library_id = ?").bind(q.library_id).fetch_all(&st.db).await?;

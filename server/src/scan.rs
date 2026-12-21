@@ -101,8 +101,10 @@ impl Scanner {
         let libs: Vec<(i64, String)> =
             sqlx::query_as("SELECT id, name FROM libraries WHERE ?1 IS NULL OR id = ?1").bind(only).fetch_all(db).await?;
         self.phase("folders", libs.len());
+        let mut new_items = Vec::new();
         for (id, name) in &libs {
-            sync_library(db, images, *id).await.map_err(|e| e.context(format!("library {name}")))?;
+            let ids = sync_library(db, images, *id).await.map_err(|e| e.context(format!("library {name}")))?;
+            new_items.push((*id, ids));
             self.tick();
         }
 
@@ -187,8 +189,28 @@ impl Scanner {
         while set.join_next().await.is_some() {
             self.tick();
         }
+        auto_narrate(db, new_items).await;
         self.phase("done", 0);
         Ok(())
+    }
+}
+
+/// New videos of a library with a narration pipeline are queued with it (after the probe: the queue reads their streams).
+async fn auto_narrate(db: &SqlitePool, new_items: Vec<(i64, Vec<i64>)>) {
+    for (lib, ids) in new_items.into_iter().filter(|(_, ids)| !ids.is_empty()) {
+        let row: Option<(Option<String>, Option<i64>, bool)> = sqlx::query_as(
+            "SELECT narration_preset, narration_user, narration_top FROM libraries WHERE id = ?",
+        )
+        .bind(lib)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten();
+        let Some((Some(preset), Some(user), top)) = row else { continue };
+        match crate::narration::queue_items(db, &preset, ids, user, top).await {
+            Ok(r) => tracing::info!("library {lib}: narration queued for {} new videos ({} skipped)", r.queued, r.skipped),
+            Err(e) => tracing::warn!("library {lib}: narration of new videos not queued: {}", e.1),
+        }
     }
 }
 
@@ -259,14 +281,15 @@ fn file_info(meta: &std::fs::Metadata) -> FileInfo {
     FileInfo { size: meta.len() as i64, mtime }
 }
 
-async fn sync_library(db: &SqlitePool, images: &Path, lib: i64) -> anyhow::Result<()> {
+/// Returns the items it added.
+async fn sync_library(db: &SqlitePool, images: &Path, lib: i64) -> anyhow::Result<Vec<i64>> {
     let roots: Vec<String> =
         sqlx::query_scalar("SELECT path FROM library_paths WHERE library_id = ?").bind(lib).fetch_all(db).await?;
     // A missing root (unmounted disk) must not wipe the library.
     let roots: Vec<String> = roots.into_iter().filter(|r| Path::new(r).is_dir()).collect();
     if roots.is_empty() {
         tracing::warn!("library {lib}: no reachable folder, skipped");
-        return Ok(());
+        return Ok(Vec::new());
     }
     let lessons = crate::settings::get(db, crate::narration::LESSONS_KEY).await.as_deref() == Some("1");
     let found = tokio::task::spawn_blocking(move || walk(&roots, lessons)).await?;
@@ -300,11 +323,12 @@ async fn sync_library(db: &SqlitePool, images: &Path, lib: i64) -> anyhow::Resul
     for id in &gone {
         sqlx::query("DELETE FROM items WHERE id = ?").bind(id).execute(&mut *tx).await?;
     }
+    let mut added = Vec::new();
     for (path, f) in found.iter().filter(|(p, _)| !seen.contains(*p)) {
         let stem = util::file_stem(path);
         let title = if util::is_srt(path) { util::split_lang(&stem).0.to_owned() } else { stem };
-        sqlx::query(
-            "INSERT INTO items (library_id, path, title, sort_title, size, mtime, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO items (library_id, path, title, sort_title, size, mtime, added_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(lib)
         .bind(path)
@@ -313,14 +337,15 @@ async fn sync_library(db: &SqlitePool, images: &Path, lib: i64) -> anyhow::Resul
         .bind(f.size)
         .bind(f.mtime)
         .bind(now)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
+        added.push(id);
     }
     tx.commit().await?;
     for id in gone {
         let _ = tokio::fs::remove_dir_all(images::dir(images, "item", id)).await;
     }
-    Ok(())
+    Ok(added)
 }
 
 /// Black bars around the picture: '' when there are none, else the picture as w:h:x:y.

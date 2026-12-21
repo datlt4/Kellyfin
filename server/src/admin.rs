@@ -322,11 +322,16 @@ pub struct LibRow {
     paths: Vec<String>,
     count: i64,
     has_image: bool,
+    /// Pipeline every new video of the library is queued with (a preset id), or none.
+    narration_preset: Option<String>,
+    /// Those jobs go to the head of the queue instead of its end.
+    narration_top: bool,
 }
 
 pub async fn libraries(State(st): State<AppState>, _a: Admin) -> ApiResult<Json<Vec<LibRow>>> {
-    let libs: Vec<(i64, String, String, i64, bool)> = sqlx::query_as(
-        "SELECT l.id, l.name, l.kind, (SELECT COUNT(*) FROM items WHERE library_id = l.id), l.image_ver IS NOT NULL
+    let libs: Vec<(i64, String, String, i64, bool, Option<String>, bool)> = sqlx::query_as(
+        "SELECT l.id, l.name, l.kind, (SELECT COUNT(*) FROM items WHERE library_id = l.id), l.image_ver IS NOT NULL, l.narration_preset,
+         l.narration_top
          FROM libraries l ORDER BY l.sort_name",
     )
     .fetch_all(&st.db)
@@ -338,7 +343,16 @@ pub async fn libraries(State(st): State<AppState>, _a: Admin) -> ApiResult<Json<
     }
     Ok(Json(
         libs.into_iter()
-            .map(|(id, name, kind, count, has_image)| LibRow { paths: by_lib.remove(&id).unwrap_or_default(), id, name, kind, count, has_image })
+            .map(|(id, name, kind, count, has_image, narration_preset, narration_top)| LibRow {
+                paths: by_lib.remove(&id).unwrap_or_default(),
+                id,
+                name,
+                kind,
+                count,
+                has_image,
+                narration_preset,
+                narration_top,
+            })
             .collect(),
     ))
 }
@@ -347,6 +361,27 @@ pub async fn libraries(State(st): State<AppState>, _a: Admin) -> ApiResult<Json<
 pub struct LibBody {
     name: Option<String>,
     paths: Option<Vec<String>>,
+    /// A preset id, or "" for none; absent leaves it (and `narration_top`) as it is.
+    narration_preset: Option<String>,
+    #[serde(default)]
+    narration_top: bool,
+}
+
+/// Sets (or with "" clears) the pipeline new videos of the library are queued with, on behalf of `user`, at the head
+/// of the queue (`top`) or its end.
+pub async fn set_narration_preset(st: &AppState, id: i64, preset: &str, top: bool, user: i64) -> ApiResult<()> {
+    let preset = preset.trim();
+    if !preset.is_empty() {
+        crate::narration::preset(&st.db, preset).await?;
+    }
+    sqlx::query("UPDATE libraries SET narration_preset = NULLIF(?, ''), narration_top = ?, narration_user = ? WHERE id = ?")
+        .bind(preset)
+        .bind(top)
+        .bind(user)
+        .bind(id)
+        .execute(&st.db)
+        .await?;
+    Ok(())
 }
 
 /// A library root must be absolute, contain no `..`, and stay out of the
@@ -401,9 +436,14 @@ async fn set_paths(st: &AppState, id: i64, paths: &[String]) -> ApiResult<()> {
     Ok(())
 }
 
-pub async fn create_library(State(st): State<AppState>, _a: Admin, Json(b): Json<LibBody>) -> ApiResult<Json<i64>> {
+pub async fn create_library(State(st): State<AppState>, a: Admin, Json(b): Json<LibBody>) -> ApiResult<Json<i64>> {
     let name = b.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad("name is required"))?;
     let paths = b.paths.unwrap_or_default();
+    Ok(Json(new_library(&st, name, &paths, b.narration_preset.as_deref().unwrap_or(""), b.narration_top, a.0.id).await?))
+}
+
+/// Creates a library and starts its first scan.
+pub async fn new_library(st: &AppState, name: &str, paths: &[String], preset: &str, top: bool, user: i64) -> ApiResult<i64> {
     let r = sqlx::query_scalar("INSERT INTO libraries (name, sort_name, created_at) VALUES (?, ?, ?) RETURNING id")
         .bind(name)
         .bind(util::sort_key(name))
@@ -414,15 +454,22 @@ pub async fn create_library(State(st): State<AppState>, _a: Admin, Json(b): Json
         Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return Err(ApiError::new(StatusCode::CONFLICT, "a library with that name exists")),
         r => r?,
     };
-    if let Err(e) = set_paths(&st, id, &paths).await {
+    let set = async {
+        set_paths(st, id, paths).await?;
+        set_narration_preset(st, id, preset, top, user).await
+    };
+    if let Err(e) = set.await {
         sqlx::query("DELETE FROM libraries WHERE id = ?").bind(id).execute(&st.db).await?;
         return Err(e);
     }
     st.scanner.start(st.db.clone(), st.images.clone(), Some(id));
-    Ok(Json(id))
+    Ok(id)
 }
 
-pub async fn update_library(State(st): State<AppState>, _a: Admin, Path(id): Path<i64>, Json(b): Json<LibBody>) -> ApiResult<StatusCode> {
+pub async fn update_library(State(st): State<AppState>, a: Admin, Path(id): Path<i64>, Json(b): Json<LibBody>) -> ApiResult<StatusCode> {
+    if let Some(p) = b.narration_preset.as_deref() {
+        set_narration_preset(&st, id, p, b.narration_top, a.0.id).await?;
+    }
     if let Some(name) = b.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         sqlx::query("UPDATE libraries SET name = ?, sort_name = ? WHERE id = ?").bind(name).bind(util::sort_key(name)).bind(id).execute(&st.db).await?;
     }

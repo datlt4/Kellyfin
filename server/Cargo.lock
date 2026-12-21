@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "kellyfin-server"
-version = "2.23.1"
+version = "2.24.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1522,6 +1522,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -1530,6 +1531,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",

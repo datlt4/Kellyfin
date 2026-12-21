@@ -1,7 +1,7 @@
 use crate::{
     auth::{self, Admin, OptUser, User},
     error::{ApiError, ApiResult},
-    admin, images, narration, openrouter, recommend, repair, scan, settings, stream, transcode, upscale, util, AppState,
+    admin, images, metube, narration, openrouter, recommend, repair, scan, settings, stream, transcode, upscale, util, AppState,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -73,6 +73,9 @@ pub fn router(st: AppState) -> Router {
         .route("/admin/users", get(admin::users).post(admin::create_user))
         .route("/admin/users/{id}", patch(admin::update_user).delete(admin::delete_user))
         .route("/admin/libraries", get(admin::libraries).post(admin::create_library))
+        .route("/admin/metube", get(metube::overview).put(metube::save_config))
+        .route("/admin/metube/cookies", put(metube::upload_cookies).delete(metube::delete_cookies))
+        .route("/admin/metube/download", post(metube::download))
         .route("/admin/libraries/{id}", patch(admin::update_library).delete(admin::delete_library))
         .route("/admin/libraries/{id}/image", put(admin::set_library_image).delete(admin::delete_library_image))
         .route("/admin/items/{id}", patch(admin::update_item))

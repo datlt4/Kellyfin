@@ -62,7 +62,12 @@ export type Info = {
   transcodes: JobInfo[];
 };
 export type UserRow = { id: number; name: string; is_admin: boolean; has_password: boolean; created_at: number };
-export type LibRow = { id: number; name: string; kind: string; paths: string[]; count: number; has_image: boolean };
+export type LibRow = { id: number; name: string; kind: string; paths: string[]; count: number; has_image: boolean; narration_preset: string | null; narration_top: boolean };
+export type MetubeDownload = {
+  id: string; url: string; title: string; folder: string; type: string; lang: string; quality: string; status: string;
+  percent: number | null; msg: string | null; error: string | null; filename: string | null; state: "downloading" | "waiting" | "done";
+};
+export type MetubeOverview = { url: string; dir: string; error: string | null; has_cookies: boolean | null; folders: string[]; downloads: MetubeDownload[] };
 export type FsList = { path: string; parent: string | null; dirs: string[] };
 export type UpscaleModel = { name: string; description: string };
 export type UpscaleOverview = {
