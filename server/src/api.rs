@@ -286,6 +286,7 @@ async fn library_items(
 ) -> ApiResult<Json<ItemPage>> {
     let order = match p.sort.as_deref() {
         Some("added") => "i.added_at DESC, i.sort_title",
+        Some("title_desc") => "i.sort_title DESC, i.id DESC",
         _ => "i.sort_title, i.id",
     };
     let v = vis(&user.0);

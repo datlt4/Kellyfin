@@ -67,7 +67,7 @@ function TreeFolder(props: { node: TreeNode; closed: () => Set<string>; onToggle
 
 export default function Library() {
   const params = useParams();
-  const [sort, setSort] = createSignal<"title" | "added">("title");
+  const [sort, setSort] = createSignal<"title" | "title_desc" | "added">("title");
   const [view, setViewSignal] = createSignal<View>(savedView());
   const setView = (v: View) => {
     setViewSignal(v);
@@ -149,8 +149,8 @@ export default function Library() {
           <Show when={user()?.is_admin && lib()}>
             <button class="btn small" onClick={() => narrate().catch((e) => notify(e.message, false))} title="Vietnamese and Chinese voice-over for every video">Narration</button>
           </Show>
-          <Show when={!isTree(view())}><Select value={sort()} onChange={(v) => setSort(v as "title" | "added")}
-            options={[{ value: "title", label: "A – Z" }, { value: "added", label: "Recently added" }]} /></Show>
+          <Show when={!isTree(view())}><Select value={sort()} onChange={(v) => setSort(v as "title" | "title_desc" | "added")}
+            options={[{ value: "title", label: "A – Z" }, { value: "title_desc", label: "Z – A" }, { value: "added", label: "Recently added" }]} /></Show>
           {/* One button: shows the current view, a click moves to the next one. */}
           <button
             class="icon view-btn"
