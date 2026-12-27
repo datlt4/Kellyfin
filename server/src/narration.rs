@@ -892,6 +892,15 @@ pub struct Queue {
 /// A preset by id: built-in ones by name, saved ones by number. (name, graph)
 pub async fn preset(db: &sqlx::SqlitePool, id: &str) -> ApiResult<(String, pipeline::Graph)> {
     if let Some((_, name, g)) = pipeline::builtins().into_iter().find(|(b, ..)| *b == id) {
+        let row: Option<(String, String)> = sqlx::query_as("SELECT name, graph FROM narration_builtin_presets WHERE id = ?")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+        if let Some((name, graph)) = row {
+            if let Ok(graph) = serde_json::from_str(&graph) {
+                return Ok((name, graph));
+            }
+        }
         return Ok((name.into(), g));
     }
     let n: i64 = id.parse().map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "unknown pipeline"))?;
@@ -1051,9 +1060,24 @@ pub struct PresetRow {
     graph: pipeline::Graph,
 }
 
+/// Admin edits to built-in pipelines: id -> (name, graph JSON).
+async fn builtin_overrides(db: &sqlx::SqlitePool) -> sqlx::Result<HashMap<String, (String, String)>> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as("SELECT id, name, graph FROM narration_builtin_presets").fetch_all(db).await?;
+    Ok(rows.into_iter().map(|(id, name, graph)| (id, (name, graph))).collect())
+}
+
 pub async fn presets(State(st): State<AppState>, _a: Admin) -> ApiResult<Json<Vec<PresetRow>>> {
-    let mut out: Vec<PresetRow> =
-        pipeline::builtins().into_iter().map(|(id, name, graph)| PresetRow { id: id.into(), name: name.into(), builtin: true, graph }).collect();
+    let overrides = builtin_overrides(&st.db).await?;
+    let mut out: Vec<PresetRow> = pipeline::builtins()
+        .into_iter()
+        .map(|(id, name, graph)| {
+            let edited = overrides.get(id).and_then(|(n, g)| serde_json::from_str(g).ok().map(|g| (n.clone(), g)));
+            match edited {
+                Some((name, graph)) => PresetRow { id: id.into(), name, builtin: true, graph },
+                None => PresetRow { id: id.into(), name: name.into(), builtin: true, graph },
+            }
+        })
+        .collect();
     let saved: Vec<(i64, String, String)> = sqlx::query_as("SELECT id, name, graph FROM narration_presets ORDER BY name").fetch_all(&st.db).await?;
     for (id, name, graph) in saved {
         if let Ok(graph) = serde_json::from_str(&graph) {
@@ -1069,13 +1093,21 @@ pub struct PresetBody {
     graph: pipeline::Graph,
 }
 
-fn checked(b: &PresetBody) -> ApiResult<(String, String)> {
+fn validate_preset(b: &PresetBody) -> ApiResult<(String, String)> {
     let name = b.name.trim();
-    if name.is_empty() || pipeline::builtins().iter().any(|(_, n, _)| *n == name) {
+    if name.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "give the pipeline its own name"));
     }
     pipeline::validate(&b.graph, SUB_LANGS).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     Ok((name.to_owned(), serde_json::to_string(&b.graph).map_err(anyhow::Error::from)?))
+}
+
+fn checked(b: &PresetBody) -> ApiResult<(String, String)> {
+    let (name, graph) = validate_preset(b)?;
+    if pipeline::builtins().iter().any(|(_, n, _)| *n == name) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "give the pipeline its own name"));
+    }
+    Ok((name, graph))
 }
 
 pub async fn create_preset(State(st): State<AppState>, _a: Admin, Json(b): Json<PresetBody>) -> ApiResult<Json<String>> {
@@ -1090,21 +1122,40 @@ pub async fn create_preset(State(st): State<AppState>, _a: Admin, Json(b): Json<
     Ok(Json(id.to_string()))
 }
 
-pub async fn update_preset(State(st): State<AppState>, _a: Admin, Path(id): Path<i64>, Json(b): Json<PresetBody>) -> ApiResult<StatusCode> {
+pub async fn update_preset(State(st): State<AppState>, _a: Admin, Path(id): Path<String>, Json(b): Json<PresetBody>) -> ApiResult<StatusCode> {
+    if pipeline::builtins().iter().any(|(b, ..)| *b == id) {
+        let (name, graph) = validate_preset(&b)?;
+        if pipeline::builtins().iter().any(|(b, n, _)| *b != id && *n == name) {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "give the pipeline its own name"));
+        }
+        sqlx::query(
+            "INSERT INTO narration_builtin_presets (id, name, graph, updated_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, graph = excluded.graph, updated_at = excluded.updated_at",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(graph)
+        .bind(util::now())
+        .execute(&st.db)
+        .await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let (name, graph) = checked(&b)?;
+    let n: i64 = id.parse().map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "unknown pipeline"))?;
     sqlx::query("UPDATE narration_presets SET name = ?, graph = ?, updated_at = ? WHERE id = ?")
         .bind(name)
         .bind(graph)
         .bind(util::now())
-        .bind(id)
+        .bind(n)
         .execute(&st.db)
         .await
         .map_err(|_| ApiError::new(StatusCode::CONFLICT, "a pipeline with that name exists"))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn delete_preset(State(st): State<AppState>, _a: Admin, Path(id): Path<i64>) -> ApiResult<StatusCode> {
-    sqlx::query("DELETE FROM narration_presets WHERE id = ?").bind(id).execute(&st.db).await?;
+pub async fn delete_preset(State(st): State<AppState>, _a: Admin, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    let n: i64 = id.parse().map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "built-in pipelines cannot be deleted"))?;
+    sqlx::query("DELETE FROM narration_presets WHERE id = ?").bind(n).execute(&st.db).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

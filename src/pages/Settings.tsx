@@ -728,7 +728,7 @@ function Upscale() {
 
 const STAGES = ["Subtitles", "Translate", "Voice (TTS)", "Mux (Kellyfin server)"];
 
-/** Built-in and saved pipelines; built-ins are read-only (duplicate them to change them). */
+/** Built-in and saved pipelines; built-in edits are saved under the built-in id. */
 function Pipelines(props: { voices: string[]; edgeVoices: string[]; onSaved: () => void }) {
   const [presets, { refetch }] = createResource(() => api<Preset[]>("/admin/narration/presets"));
   const [sel, setSel] = createSignal("whisper");
@@ -774,12 +774,14 @@ function Pipelines(props: { voices: string[]; edgeVoices: string[]; onSaved: () 
       <div class="row-btns">
         <Select value={sel()} onChange={setSel} options={(presets() ?? []).map((p) => ({ value: p.id, label: `${p.name}${p.builtin ? " (built-in)" : ""}` }))} />
         <button type="button" class="btn small" onClick={duplicate} disabled={!draft()}>Duplicate</button>
-        <Show when={current() && !current()!.builtin}>
+        <Show when={current()}>
           <button type="button" class="btn small primary" onClick={save}>Save</button>
+        </Show>
+        <Show when={current() && !current()!.builtin}>
           <button type="button" class="btn small danger" onClick={remove}>Delete</button>
         </Show>
       </div>
-      <Show when={current() && !current()!.builtin && draft()}>
+      <Show when={current() && draft()}>
         <label class="pipe-name">Name <input value={draft()!.name} onInput={(e) => setDraft({ ...draft()!, name: e.currentTarget.value })} /></label>
       </Show>
       <act.Note />
@@ -789,11 +791,11 @@ function Pipelines(props: { voices: string[]; edgeVoices: string[]; onSaved: () 
             graph={d().graph}
             voices={props.voices}
             edgeVoices={props.edgeVoices}
-            onChange={current()?.builtin ? undefined : (graph) => setDraft({ ...d(), graph })}
+            onChange={(graph) => setDraft({ ...d(), graph })}
           />
         )}
       </Show>
-      <Show when={current()?.builtin}><p class="muted small">Built-in: press Duplicate to make your own version.</p></Show>
+      <Show when={current()?.builtin}><p class="muted small">Built-in: press Save to change it for every new queue; queued jobs keep their copy.</p></Show>
     </section>
   );
 }
