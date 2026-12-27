@@ -1057,6 +1057,8 @@ pub struct PresetRow {
     id: String,
     name: String,
     builtin: bool,
+    /// A built-in changed by an admin.
+    edited: bool,
     graph: pipeline::Graph,
 }
 
@@ -1073,15 +1075,15 @@ pub async fn presets(State(st): State<AppState>, _a: Admin) -> ApiResult<Json<Ve
         .map(|(id, name, graph)| {
             let edited = overrides.get(id).and_then(|(n, g)| serde_json::from_str(g).ok().map(|g| (n.clone(), g)));
             match edited {
-                Some((name, graph)) => PresetRow { id: id.into(), name, builtin: true, graph },
-                None => PresetRow { id: id.into(), name: name.into(), builtin: true, graph },
+                Some((name, graph)) => PresetRow { id: id.into(), name, builtin: true, edited: true, graph },
+                None => PresetRow { id: id.into(), name: name.into(), builtin: true, edited: false, graph },
             }
         })
         .collect();
     let saved: Vec<(i64, String, String)> = sqlx::query_as("SELECT id, name, graph FROM narration_presets ORDER BY name").fetch_all(&st.db).await?;
     for (id, name, graph) in saved {
         if let Ok(graph) = serde_json::from_str(&graph) {
-            out.push(PresetRow { id: id.to_string(), name, builtin: false, graph });
+            out.push(PresetRow { id: id.to_string(), name, builtin: false, edited: false, graph });
         }
     }
     Ok(Json(out))
@@ -1102,16 +1104,26 @@ fn validate_preset(b: &PresetBody) -> ApiResult<(String, String)> {
     Ok((name.to_owned(), serde_json::to_string(&b.graph).map_err(anyhow::Error::from)?))
 }
 
-fn checked(b: &PresetBody) -> ApiResult<(String, String)> {
+/// Validated (name, graph JSON) whose name no other pipeline (built-in as shown, or saved) has; `own` is the pipeline being saved.
+async fn checked(db: &sqlx::SqlitePool, b: &PresetBody, own: &str) -> ApiResult<(String, String)> {
     let (name, graph) = validate_preset(b)?;
-    if pipeline::builtins().iter().any(|(_, n, _)| *n == name) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "give the pipeline its own name"));
+    let overrides = builtin_overrides(db).await?;
+    let builtin = pipeline::builtins()
+        .iter()
+        .any(|(id, n, _)| *id != own && overrides.get(*id).map_or(*n, |(o, _)| o.as_str()) == name);
+    let saved: Option<i64> = sqlx::query_scalar("SELECT id FROM narration_presets WHERE name = ? AND CAST(id AS TEXT) <> ?")
+        .bind(&name)
+        .bind(own)
+        .fetch_optional(db)
+        .await?;
+    if builtin || saved.is_some() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "a pipeline with that name exists"));
     }
     Ok((name, graph))
 }
 
 pub async fn create_preset(State(st): State<AppState>, _a: Admin, Json(b): Json<PresetBody>) -> ApiResult<Json<String>> {
-    let (name, graph) = checked(&b)?;
+    let (name, graph) = checked(&st.db, &b, "").await?;
     let id: i64 = sqlx::query_scalar("INSERT INTO narration_presets (name, graph, updated_at) VALUES (?, ?, ?) RETURNING id")
         .bind(name)
         .bind(graph)
@@ -1124,10 +1136,7 @@ pub async fn create_preset(State(st): State<AppState>, _a: Admin, Json(b): Json<
 
 pub async fn update_preset(State(st): State<AppState>, _a: Admin, Path(id): Path<String>, Json(b): Json<PresetBody>) -> ApiResult<StatusCode> {
     if pipeline::builtins().iter().any(|(b, ..)| *b == id) {
-        let (name, graph) = validate_preset(&b)?;
-        if pipeline::builtins().iter().any(|(b, n, _)| *b != id && *n == name) {
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, "give the pipeline its own name"));
-        }
+        let (name, graph) = checked(&st.db, &b, &id).await?;
         sqlx::query(
             "INSERT INTO narration_builtin_presets (id, name, graph, updated_at) VALUES (?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, graph = excluded.graph, updated_at = excluded.updated_at",
@@ -1140,7 +1149,7 @@ pub async fn update_preset(State(st): State<AppState>, _a: Admin, Path(id): Path
         .await?;
         return Ok(StatusCode::NO_CONTENT);
     }
-    let (name, graph) = checked(&b)?;
+    let (name, graph) = checked(&st.db, &b, &id).await?;
     let n: i64 = id.parse().map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "unknown pipeline"))?;
     sqlx::query("UPDATE narration_presets SET name = ?, graph = ?, updated_at = ? WHERE id = ?")
         .bind(name)
@@ -1153,8 +1162,13 @@ pub async fn update_preset(State(st): State<AppState>, _a: Admin, Path(id): Path
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Deletes a saved pipeline, or puts a built-in back to its default.
 pub async fn delete_preset(State(st): State<AppState>, _a: Admin, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    let n: i64 = id.parse().map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "built-in pipelines cannot be deleted"))?;
+    if pipeline::builtins().iter().any(|(b, ..)| *b == id) {
+        sqlx::query("DELETE FROM narration_builtin_presets WHERE id = ?").bind(&id).execute(&st.db).await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let n: i64 = id.parse().map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "unknown pipeline"))?;
     sqlx::query("DELETE FROM narration_presets WHERE id = ?").bind(n).execute(&st.db).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1291,6 +1305,27 @@ mod tests {
         // A video without subtitles has nothing.
         let t = crate::stream::subtitle_tracks(&path("003 C.mp4"), &null);
         assert!(sub_map(&path("003 C.mp4"), t).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn pipeline_names_stay_unique() {
+        let d = std::env::temp_dir().join(format!("kf-presets-{}", std::process::id()));
+        let db = crate::db::open(&d).await.unwrap();
+        let body = |name: &str| PresetBody { name: name.into(), graph: pipeline::builtins().remove(0).2 };
+        let taken = |r: ApiResult<(String, String)>| r.is_err();
+        // A built-in keeps its own name; another pipeline cannot take it.
+        assert!(!taken(checked(&db, &body("Default · Whisper"), "whisper").await));
+        assert!(taken(checked(&db, &body("Default · Whisper"), "ocr").await));
+        assert!(taken(checked(&db, &body("Default · Whisper"), "").await));
+        sqlx::query("INSERT INTO narration_builtin_presets (id, name, graph, updated_at) VALUES ('ocr', 'Mine', '{}', 0)").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO narration_presets (name, graph, updated_at) VALUES ('Saved', '{}', 0)").execute(&db).await.unwrap();
+        // An edited built-in is known by its new name, and frees the old one.
+        assert!(taken(checked(&db, &body("Mine"), "").await));
+        assert!(!taken(checked(&db, &body("Default · OCR (burned-in subtitles)"), "").await));
+        assert!(taken(checked(&db, &body("Saved"), "whisper").await));
+        assert!(!taken(checked(&db, &body("Saved"), "1").await));
+        db.close().await;
         let _ = std::fs::remove_dir_all(&d);
     }
 }

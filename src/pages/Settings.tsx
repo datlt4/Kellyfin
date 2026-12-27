@@ -763,6 +763,13 @@ function Pipelines(props: { voices: string[]; edgeVoices: string[]; onSaved: () 
       await reload("whisper");
     });
   };
+  const reset = () => {
+    if (!confirm(`Put "${draft()!.name}" back to its default? Queued jobs keep their copy.`)) return;
+    act.run(async () => {
+      await api(`/admin/narration/presets/${sel()}`, { method: "DELETE" });
+      await reload();
+    }, "Reset");
+  };
   return (
     <section class="panel">
       <h2>Pipelines</h2>
@@ -779,6 +786,9 @@ function Pipelines(props: { voices: string[]; edgeVoices: string[]; onSaved: () 
         </Show>
         <Show when={current() && !current()!.builtin}>
           <button type="button" class="btn small danger" onClick={remove}>Delete</button>
+        </Show>
+        <Show when={current()?.edited}>
+          <button type="button" class="btn small" onClick={reset}>Reset to default</button>
         </Show>
       </div>
       <Show when={current() && draft()}>
