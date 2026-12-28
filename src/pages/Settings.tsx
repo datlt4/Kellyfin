@@ -1061,7 +1061,7 @@ function YouTube() {
   const [url, setUrl] = createSignal("");
   const [quality, setQuality] = createSignal("1080");
   const [codec, setCodec] = createSignal("h264");
-  const [folder, setFolder] = createSignal("");
+  const [folder, setFolder] = createSignal(NEW);
   const [newFolder, setNewFolder] = createSignal("");
   const [lib, setLib] = createSignal(NEW);
   const [libName, setLibName] = createSignal("");
@@ -1087,6 +1087,20 @@ function YouTube() {
     const l = (libs() ?? []).find((l) => String(l.id) === id);
     setPreset(l?.narration_preset ?? "");
     setTop(l?.narration_top ?? false);
+  }));
+  // A playlist link names the new folder after the playlist (MeTube still adds its own sub-folder inside).
+  let asked = "";
+  createEffect(on(url, (u) => {
+    const link = u.trim();
+    if (!/^https?:\/\//.test(link) || link === asked) return;
+    asked = link;
+    api<string | null>("/admin/metube/link", { method: "POST", body: JSON.stringify({ url: link }) })
+      .then((title) => {
+        if (!title || url().trim() !== link) return;
+        setFolder(NEW);
+        setNewFolder(title.replace(/[\/\\:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim());
+      })
+      .catch(() => {});
   }));
   const dlAct = useAction();
   const [sending, setSending] = createSignal(false);
@@ -1154,7 +1168,7 @@ function YouTube() {
         <label>Resolution<Select value={quality()} onChange={setQuality} options={QUALITIES} /></label>
         <label>Codec<Select value={codec()} onChange={setCodec} options={CODECS} /></label>
         <label>Folder
-          <Select value={folder()} onChange={setFolder} options={[{ value: "", label: "(the MeTube folder itself)" }, ...(ov()?.folders ?? []).map((f) => ({ value: f, label: f })), { value: NEW, label: "+ New folder…" }]} />
+          <Select value={folder()} onChange={setFolder} options={[...(ov()?.folders ?? []).map((f) => ({ value: f, label: f })), { value: NEW, label: "+ New folder…" }]} />
         </label>
         <Show when={folder() === NEW}>
           <label>New folder name<input value={newFolder()} placeholder="Channel name/Playlist" onInput={(e) => setNewFolder(e.currentTarget.value)} /></label>

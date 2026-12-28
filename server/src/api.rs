@@ -76,6 +76,7 @@ pub fn router(st: AppState) -> Router {
         .route("/admin/metube", get(metube::overview).put(metube::save_config))
         .route("/admin/metube/cookies", put(metube::upload_cookies).delete(metube::delete_cookies))
         .route("/admin/metube/download", post(metube::download))
+        .route("/admin/metube/link", post(metube::link_info))
         .route("/admin/libraries/{id}", patch(admin::update_library).delete(admin::delete_library))
         .route("/admin/libraries/{id}/image", put(admin::set_library_image).delete(admin::delete_library_image))
         .route("/admin/items/{id}", patch(admin::update_item))

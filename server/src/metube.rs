@@ -209,6 +209,21 @@ pub struct Download {
     thumbnail: bool,
 }
 
+#[derive(Deserialize)]
+pub struct Link {
+    url: String,
+}
+
+/// The playlist's title for a playlist link; None for a single video (or when MeTube cannot tell).
+pub async fn link_info(State(st): State<AppState>, _a: Admin, Json(l): Json<Link>) -> ApiResult<Json<Option<String>>> {
+    let (url, _) = need_conf(&st).await?;
+    let title = match call(&url, "browse", Some(serde_json::json!({ "url": l.url.trim() })), 60).await {
+        Ok(v) => v["title"].as_str().map(str::to_owned),
+        Err(_) => None,
+    };
+    Ok(Json(title))
+}
+
 pub async fn download(State(st): State<AppState>, a: Admin, Json(d): Json<Download>) -> ApiResult<Json<i64>> {
     let (url, dir) = need_conf(&st).await?;
     let link = d.url.trim();
@@ -228,6 +243,9 @@ pub async fn download(State(st): State<AppState>, a: Admin, Json(d): Json<Downlo
         return Err(bad("subtitle languages are codes such as en, vi, zh-Hans"));
     }
     let folder = clean_folder(&d.folder)?;
+    if folder.is_empty() {
+        return Err(bad("pick or create a folder: a library on the whole MeTube folder would take every video in it"));
+    }
     let full = Path::new(&dir).join(&folder);
     tokio::fs::create_dir_all(&full).await.with_context(|| format!("create {}", full.display()))?;
     let full = full.to_string_lossy().trim_end_matches('/').to_owned();
