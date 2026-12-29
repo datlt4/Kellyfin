@@ -769,51 +769,82 @@ def place_lines(cues, clip, duration, dest, sequential=False, who="edge-tts"):
     """Every line's clip (`clip(i)`, its audio file) at the line's start on one 48 kHz stereo timeline as long as the
     video; `sequential`: one line after the other (an audio lesson has no picture to keep time with). A clip longer than
     its slot (next start - this start) is sped up with atempo to fit, never slowed down. Returns the lines left silent
-    because their clip could not be read."""
-    unreadable, placed, cursor = [], [], 0
+    because their clip could not be read. The timeline is streamed to ffmpeg: an 11-hour video does not fit in RAM."""
+    unreadable, cursor = [], 0
     sped_n, sped_max = 0, 1.0
-    for i, (start, _, text) in enumerate(cues):
-        path = clip(i)
-        if not os.path.isfile(path):
-            continue
-        pcm = decode_pcm(path)
-        if not pcm:
-            unreadable.append(text)
-            continue
-        a = np.frombuffer(pcm[: len(pcm) // 4 * 4], dtype=np.int16).astype(np.int32)
-        if sequential:
-            placed.append((cursor, a))
-            cursor += len(a) + int(PODCAST_GAP * SR) * 2
-        else:
-            nxt = cues[i + 1][0] if i + 1 < len(cues) else duration
-            window = nxt - start - (0.10 if i + 1 >= len(cues) else 0.15)
-            if window < 0.3:
-                window = 0.3
-            dur = len(a) / 2 / SR
-            if dur > window > 0:
-                speed = dur / window
-                fast = decode_pcm(path, speed)
-                if fast:
-                    fa = np.frombuffer(fast[: len(fast) // 4 * 4], dtype=np.int16).astype(np.int32)
-                    maxn = int(window * SR) * 2
-                    if len(fa) > maxn:
-                        fa = fa[:maxn]
-                    a = fa
-                    sped_n += 1
-                    sped_max = max(sped_max, speed)
-            placed.append((int(start * SR) * 2, a))
+    mp3 = ["-ac", "1", "-b:a", "80k"] if dest.endswith(".mp3") else []
+    wav = ["-rf64", "auto"] if dest.endswith(".wav") else []  # a wav past 4 GB needs RF64
+    ff = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "s16le", "-ac", "2", "-ar", str(SR), "-i", "-", *mp3, *wav, dest],
+                          stdin=subprocess.PIPE)
+    pos, pend = 0, np.zeros(0, dtype=np.int32)  # samples written so far; the not yet written tail, from pos
+
+    def write(upto):
+        """Writes the timeline up to sample `upto` (silence where no line is)."""
+        nonlocal pos, pend
+        if upto <= pos:
+            return
+        out = np.zeros(upto - pos, dtype=np.int32)
+        n = min(len(pend), len(out))
+        out[:n] = pend[:n]
+        pend = pend[n:]
+        for i in range(0, len(out), SR * 2 * 60):  # a minute at a time
+            ff.stdin.write(np.clip(out[i: i + SR * 2 * 60], -32767, 32767).astype(np.int16).tobytes())
+        pos = upto
+
+    def add(off, a):
+        nonlocal pend
+        write(off)  # lines come in time order: what is before this one is final
+        a = a[max(0, pos - off):]
+        if len(pend) < len(a):
+            pend = np.concatenate([pend, np.zeros(len(a) - len(pend), dtype=np.int32)])
+        pend[: len(a)] += a
+
+    try:
+        for i, (start, _, text) in enumerate(cues):
+            path = clip(i)
+            if not os.path.isfile(path):
+                continue
+            pcm = decode_pcm(path)
+            if not pcm:
+                unreadable.append(text)
+                continue
+            a = np.frombuffer(pcm[: len(pcm) // 4 * 4], dtype=np.int16).astype(np.int32)
+            if sequential:
+                add(cursor, a)
+                cursor += len(a) + int(PODCAST_GAP * SR) * 2
+            else:
+                nxt = cues[i + 1][0] if i + 1 < len(cues) else duration
+                window = nxt - start - (0.10 if i + 1 >= len(cues) else 0.15)
+                if window < 0.3:
+                    window = 0.3
+                dur = len(a) / 2 / SR
+                if dur > window > 0:
+                    speed = dur / window
+                    fast = decode_pcm(path, speed)
+                    if fast:
+                        fa = np.frombuffer(fast[: len(fast) // 4 * 4], dtype=np.int16).astype(np.int32)
+                        maxn = int(window * SR) * 2
+                        if len(fa) > maxn:
+                            fa = fa[:maxn]
+                        a = fa
+                        sped_n += 1
+                        sped_max = max(sped_max, speed)
+                end = int((duration + 1) * SR) * 2
+                off = int(start * SR) * 2
+                add(off, a[: max(0, end - off)])
+        write(cursor if sequential else int((duration + 1) * SR) * 2)
+        ff.stdin.close()
+    except BaseException:
+        ff.kill()
+        raise
+    finally:
+        ff.wait()
+    if ff.returncode != 0:
+        raise subprocess.CalledProcessError(ff.returncode, "ffmpeg")
     if sped_n and not sequential:
         log(f"{who}: {sped_n} of {len(cues)} lines sped up to fit their slot (max {sped_max:.2f}x)")
     if unreadable:
         log(f"{who} audio unreadable for {len(unreadable)} lines (left silent): {[t[:30] for t in unreadable]}")
-    buf = np.zeros(cursor if sequential else int((duration + 1) * SR) * 2, dtype=np.int32)
-    for off, a in placed:
-        n = max(0, min(len(a), len(buf) - off))
-        buf[off: off + n] += a[:n]
-    pcm = np.clip(buf, -32767, 32767).astype(np.int16).tobytes()
-    mp3 = ["-ac", "1", "-b:a", "80k"] if dest.endswith(".mp3") else []
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "s16le", "-ac", "2", "-ar", str(SR), "-i", "-", *mp3, dest],
-                   input=pcm, check=True)
     return unreadable
 
 
@@ -1370,8 +1401,9 @@ def process(job):
 _report = {"at": 0.0, "edge_at": 0.0, "checks": [], "voices": [], "edge": None, "edge_voices": []}
 
 
-def health():
-    """Whisper, Argos, VieNeu about once a minute and edge-tts every five, for Settings -> Narration."""
+def health(busy=False):
+    """Whisper, Argos, VieNeu about once a minute and edge-tts every five, for Settings -> Narration. `busy` (videos in
+    work): a service that answered keeps its last check (a probe could time out behind a job), one that did not is asked again."""
     now = time.time()
     if now - _report["at"] < 60:
         return _report["checks"], _report["voices"]
@@ -1443,12 +1475,15 @@ def health():
                 pass
         return _report["edge"], "Microsoft speech service reachable" if _report["edge"] else "no audio"
 
-    checks = [probe("Whisper (subtitles)", whisper_ok), probe("EasyOCR (burned-in subtitles)", ocr_ok),
-              probe("Argos (translation)", argos_ok),
-              probe("VieNeu (Vietnamese voice)", vieneu_ok), probe("ViFast (Vietnamese voice)", vifast_ok),
-              probe("ZeroTTS (Vietnamese voice, PC GPU)", zerotts_ok),
-              probe("edge-tts (Chinese voice, Internet)", edge_ok),
-              probe("OpenRouter (free vision OCR)", openrouter_ok)]
+    last = {c["name"]: c for c in _report["checks"]} if busy else {}
+    keep = lambda name: name in last and last[name]["ok"]
+    checks = [last[name] if keep(name) else probe(name, fn) for name, fn in [
+        ("Whisper (subtitles)", whisper_ok), ("EasyOCR (burned-in subtitles)", ocr_ok), ("Argos (translation)", argos_ok),
+        ("VieNeu (Vietnamese voice)", vieneu_ok), ("ViFast (Vietnamese voice)", vifast_ok),
+        ("ZeroTTS (Vietnamese voice, PC GPU)", zerotts_ok), ("edge-tts (Chinese voice, Internet)", edge_ok),
+        ("OpenRouter (free vision OCR)", openrouter_ok)]]
+    if keep("VieNeu (Vietnamese voice)"):
+        voices = _report["voices"]
     _report.update(at=now, checks=checks, voices=voices)
     return checks, voices
 
@@ -1480,8 +1515,7 @@ def main():
     running = {}  # job id -> thread
     while True:
         running = {i: t for i, t in running.items() if t.is_alive()}
-        # While videos are in work the services are busy: the last check stands (a probe could time out behind a job).
-        checks, voices = (_report["checks"], _report["voices"]) if running and _report["checks"] else health()
+        checks, voices = health(busy=bool(running))
         try:
             r = kf.post(kf_url("/narrator/claim"), json={"worker": NAME, "checks": checks, "voices": voices,
                                                          "edge_voices": _report["edge_voices"], "active": list(running),
